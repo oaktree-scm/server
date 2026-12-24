@@ -5,7 +5,7 @@ use crate::directory::grant_on_repo;
 use crate::issues::close_referenced;
 use crate::leases::blocking_lease;
 use crate::merge_queue::left_by_landing;
-use crate::objects::{add_to_pool, admit, vouch};
+use crate::objects::{add_to_pool, admit, is_admitted, vouch};
 use crate::operation::{Cx, Page, Run, emit_event, list_page};
 use crate::pipeline_spec::Trigger;
 use crate::pipelines::{Purpose, Scheduler, Start};
@@ -144,6 +144,7 @@ pub struct Examined {
     pub repo: Repo,
     pub comment_only: BTreeSet<RepoPath>,
     pub candidates: Vec<LandCandidate>,
+    pub starts_at: Option<ObjectId>,
 }
 
 pub enum Examination {
@@ -193,11 +194,21 @@ impl PlatformService {
             let comment_only = gate.comment_only_paths()?;
             gate.check_rules(tx, &comment_only)?;
             let candidates = gate.verify_authors(tx)?;
+            let base = landing.stack.first().and_then(|first| first.parents.first());
+            let starts_at = match base {
+                Some(base)
+                    if !repo.is_protected(&landing.target_ref) && is_admitted(tx, &repo.id, base)? =>
+                {
+                    Some(*base)
+                }
+                _ => None,
+            };
             Ok(Examination::Fine(Box::new(Examined {
                 permit,
                 repo,
                 comment_only,
                 candidates,
+                starts_at,
             })))
         })
     }
@@ -213,6 +224,7 @@ impl PlatformService {
             repo,
             comment_only,
             candidates,
+            starts_at,
         } = match self.examine(caller, landing, now_ns)? {
             Examination::Fine(examined) => *examined,
             Examination::AlreadyLanded(changes) => {
@@ -222,6 +234,7 @@ impl PlatformService {
         let request = LandRequest {
             repo_ns: repo.id.clone(),
             target_ref: landing.target_ref.clone(),
+            starts_at,
             stack: candidates,
             principal: permit.actor().to_string(),
             landed_at_ns: now_ns,

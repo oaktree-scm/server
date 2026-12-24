@@ -1,5 +1,6 @@
 mod support;
 
+use oaktree_crypto::HybridKeypair;
 use oaktree_platform::ErrorKind;
 use oaktree_platform::operation::Options;
 use serde_json::{Value, json};
@@ -173,5 +174,67 @@ fn a_job_says_why_it_waits_and_an_issue_who_closed_it() -> TestResult {
     assert_eq!((&issue["closed_by"], &issue["fixed_by"]), (&json!("ben"), &json!([])));
     let issue = world.call(&ben, "issue.update", at(json!({ "number": 1, "state": "open" })))?;
     assert_eq!(issue["closed_by"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn landing_starts_a_new_branch_unless_it_is_protected() -> TestResult {
+    let (world, ana, ben) = shared()?;
+    let rules = json!({ "protected_branches": ["release/*"], "approvals_needed": 1 });
+    let land = |who: &Person, branch: &str, change| {
+        world.call(who, "change.land", at(json!({ "branch": branch, "changes": [change] })))
+    };
+    let one = world.change(&ana, "ana", "app", None, &[("a", Some("1\n"))])?;
+    land(&ana, "main", one)?;
+    let two = world.change(&ben, "ana", "app", Some(one), &[("a", Some("2\n"))])?;
+    let three = world.change(&ben, "ana", "app", Some(two), &[("a", Some("3\n"))])?;
+    assert_eq!(kind_of(land(&ben, "side", three)), Some(ErrorKind::NotFound), "its base is unknown");
+    let review = at(json!({ "title": "t", "branch": "main", "changes": [two, three] }));
+    world.call(&ben, "review.create", review)?;
+    assert_eq!(land(&ben, "side", three)?["status"], "landed");
+    let read = |branch: &str| world.call(&ana, "ref.get", at(json!({ "revision": branch })));
+    assert_eq!((read("side")?, read("main")?), (json!(three), json!(one)));
+
+    world.call(&ana, "repo.set_policy", at(json!({ "policy": rules })))?;
+    assert_eq!(kind_of(land(&ben, "release/1", three)), Some(ErrorKind::Forbidden));
+    let open = json!({ "policy": { "approvals_needed": 0 } });
+    world.call(&ana, "repo.set_policy", at(open))?;
+    let refused = land(&ben, "release/1", three)?;
+    assert_eq!(refused["status"], "conflicted", "what nobody landed would have come along");
+    assert!(read("release/1").is_err());
+    Ok(())
+}
+
+#[test]
+fn an_account_for_automation_keeps_to_its_place_and_can_be_stopped() -> TestResult {
+    let (world, ana, _) = shared()?;
+    world.call(&ana, "repo.create", json!({ "org": "ana", "name": "other" }))?;
+    let key = HybridKeypair::generate()?;
+    let wanted = |org: &str, limits: Value| {
+        json!({ "org": org, "name": "deploy", "role": "write", "limits": limits, "public_key": key.public_key() })
+    };
+    let create = |input: Value| world.call(&ana, "service_account.create", input);
+    assert_eq!(kind_of(create(wanted("ana", json!({ "org": "ben" })))), Some(ErrorKind::Invalid));
+    let more = json!({ "permissions": ["repo.admin"] });
+    assert!(create(wanted("ana", more)).is_err(), "it may do more than its role");
+    create(wanted("ana", json!({ "repo": "app", "write_paths": ["charts"] })))?;
+
+    let bot = world.sign_in("svc.ana.deploy", key)?;
+    let seen = |repo: &str| world.call(&bot, "repo.get", json!({ "org": "ana", "repo": repo }));
+    assert!(seen("app").is_ok());
+    assert_eq!(kind_of(seen("other")), Some(ErrorKind::NotFound));
+    let land = |change| world.call(&bot, "change.land", at(json!({ "branch": "main", "changes": [change] })));
+    let inside = world.change(&bot, "ana", "app", None, &[("charts/a", Some("1\n"))])?;
+    land(inside)?;
+    let outside = world.change(&bot, "ana", "app", Some(inside), &[("src/a", Some("1\n"))])?;
+    assert_eq!(kind_of(land(outside)), Some(ErrorKind::Forbidden));
+
+    let stop = json!({ "org": "ana", "account": "svc.ana.deploy" });
+    let other = json!({ "org": "ana", "account": "ben" });
+    assert_eq!(kind_of(world.call(&ana, "service_account.remove", other)), Some(ErrorKind::NotFound));
+    assert!(world.call(&bot, "service_account.remove", stop.clone()).is_err());
+    world.call(&ana, "service_account.remove", stop)?;
+    assert!(seen("app").is_err());
+    assert!(world.sign_in("svc.ana.deploy", bot.key).is_err());
     Ok(())
 }

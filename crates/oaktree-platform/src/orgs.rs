@@ -37,6 +37,20 @@ pub enum Role {
 }
 
 impl Role {
+    pub const ALL: [Self; 6] =
+        [Self::Member, Self::Read, Self::Triage, Self::Write, Self::Maintainer, Self::Owner];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Read => "read",
+            Self::Triage => "triage",
+            Self::Write => "write",
+            Self::Maintainer => "maintainer",
+            Self::Owner => "owner",
+        }
+    }
+
     pub const fn permissions(self) -> Permissions {
         const MEMBER: Permissions = Permissions::READ_ORG;
         const READ: Permissions = MEMBER

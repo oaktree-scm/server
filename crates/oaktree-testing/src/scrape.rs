@@ -48,7 +48,7 @@ pub fn check_commands(program: &str, binary: &Path, text: &str) -> Any<usize> {
         let is_plain = |word: &&str| word.chars().all(|c| c.is_ascii_lowercase() || c == '-');
         let command: Vec<&str> = words[1..].iter().copied().take_while(is_plain).collect();
         let command: Vec<&str> =
-            command.into_iter().take_while(|word| !word.starts_with("--")).take(2).collect();
+            command.into_iter().take_while(|word| !word.starts_with('-')).take(2).collect();
         let help = Command::new(binary).args(&command).arg("--help").output()?;
         let shown = String::from_utf8_lossy(&help.stdout);
         let is_known = |word: &str| {

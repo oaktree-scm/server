@@ -532,6 +532,17 @@ impl Run for SetPathRules {
     }
 }
 
+pub fn add_collaborator(
+    tx: &mut Transaction,
+    repo_id: &str,
+    account: &str,
+    role: Role,
+) -> Result<(), PlatformError> {
+    let mut repo = require_repo(tx, repo_id)?;
+    repo.collaborators.insert(account.to_string(), role);
+    save_repo(tx, &repo)
+}
+
 operation! {
     "collaborator.set" Put "/v1/repos/{org}/{repo}/collaborators/{account}"
     "Give an account a role on one repository, or remove it by leaving out the role"

@@ -27,6 +27,7 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         Entry::of::<accounts::ListTokens>(),
         Entry::of::<accounts::RevokeToken>(),
         Entry::of::<accounts::CreateServiceAccount>(),
+        Entry::of::<accounts::RemoveServiceAccount>(),
         Entry::of::<closing::ExportAccount>(),
         Entry::of::<closing::DeleteAccount>(),
         Entry::of::<closing::DeleteOrg>(),

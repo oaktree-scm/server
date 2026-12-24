@@ -1,11 +1,12 @@
 use crate::directory::{find_org, repo_id_by_name, validate_slug};
 use crate::operation::{Cx, Page, Run, list_page};
-use crate::orgs::{Member, Role, found_org};
+use crate::orgs::{Member, Role, drop_member, found_org, load_member};
+use crate::repos::add_collaborator;
 use crate::{PlatformError, PlatformService, operation, public_operation};
 use oaktree_auth::{
-    Account, AccountKey, AccountKind, AgentSpec, Binding, Delegation, DeviceLoginStarted, IssuedToken,
-    KeyProof, Narrowing, OrgName, Permissions, Subject, Ttl, account_key_name, active_account,
-    approve_device_login, check_sign_in, find_device_login, finish_device_login, load_account,
+    Account, AccountKey, AccountKind, AdminRepo, AgentSpec, Binding, Delegation, DeviceLoginStarted, IssuedToken,
+    KeyProof, Narrowing, OrgName, Permissions, RepoName, RepoRef, Subject, Ttl,
+    account_key_name, active_account, approve_device_login, check_sign_in, find_device_login, finish_device_login, load_account,
     random_id, save_account, start_device_login,
 };
 use oaktree_core::RepoPath;
@@ -13,6 +14,7 @@ use oaktree_crypto::HybridPublicKey;
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 const CODES: &str = "sys.enrollment_codes";
 const OPERATOR: &str = "sys.operator";
@@ -540,6 +542,9 @@ operation! {
         role: Role,
         #[serde(default)]
         display_name: Option<String>,
+        #[serde(default)]
+        #[schemars(description = "Only one repository, or only some paths")]
+        limits: Limits,
     }
     org AdminOrg => AccountView
 }
@@ -558,10 +563,29 @@ impl Run for CreateServiceAccount {
             return Err(PlatformError::Conflict(format!("'{id}' already exists")));
         }
         let mut key = first_key(self.public_key.clone(), "service key", cx.now_ns);
-        key.limits = Narrowing {
-            org_id: Some(org.id.clone()),
-            ..Narrowing::unrestricted(self.role.permissions())
+        if self.limits.org.as_ref().is_some_and(|other| *other != org.slug) {
+            return Err(PlatformError::Validation(format!("it can only work in '{}'", org.slug)));
+        }
+        let own = Limits {
+            org: Some(org.slug.clone()),
+            ..self.limits.clone()
         };
+        let role = match &self.limits.repo {
+            Some(name) => {
+                let place = RepoName {
+                    org: &org.slug,
+                    repo: name,
+                };
+                let repo = cx.permit_for::<AdminRepo, RepoRef>(place)?.target().id.clone();
+                add_collaborator(cx.tx, &repo, &id, self.role)?;
+                Role::Member
+            }
+            None => self.role,
+        };
+        key.limits = own.resolve(cx.tx, self.role.permissions())?;
+        if !self.role.permissions().contains(key.limits.permissions) {
+            return Err(PlatformError::Validation("the role does not allow that much".to_string()));
+        }
         let account = Account {
             display_name: self.display_name.clone().unwrap_or_else(|| id.clone()),
             id: id.clone(),
@@ -580,11 +604,40 @@ impl Run for CreateServiceAccount {
             &org.id,
             &Member {
                 account: id,
-                role: self.role,
+                role,
                 added_by: cx.actor().to_string(),
                 added_at_ns: cx.now_ns,
             },
         )?;
+        Ok(account.into())
+    }
+}
+
+operation! {
+    "service_account.remove" Delete "/v1/orgs/{org}/service-accounts/{account}"
+    "Stop an account for automation, now and for good"
+    struct RemoveServiceAccount {
+        #[schemars(description = "Its whole name, such as 'svc.acme.deploy'")]
+        account: String,
+    }
+    org AdminOrg => AccountView
+}
+
+impl Run for RemoveServiceAccount {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountView, PlatformError> {
+        let org_id = cx.target().id.clone();
+        let unknown = || PlatformError::NotFound(format!("service account '{}'", self.account));
+        let mut account = load_account(cx.tx, &self.account)?.ok_or_else(unknown)?;
+        if !matches!(&account.kind, AccountKind::Service { org_id: owner } if *owner == org_id) {
+            return Err(unknown());
+        }
+        account.disabled = true;
+        save_account(cx.tx, &account)?;
+        cx.service.auth().revoke_all(cx.tx, &format!("account:{}", account.id))?;
+        if load_member(cx.tx, &org_id, &account.id)?.is_some() {
+            drop_member(cx.tx, &org_id, &account.id)?;
+        }
+        cx.emit("service_account.removed", json!({ "account": account.id }))?;
         Ok(account.into())
     }
 }
