@@ -1,0 +1,818 @@
+use crate::breakages::{LandingRecord, record_landing};
+use crate::checks::{CheckState, require_passed};
+use crate::comment_only::only_comments_changed;
+use crate::directory::grant_on_repo;
+use crate::issues::close_referenced;
+use crate::leases::blocking_lease;
+use crate::merge_queue::left_by_landing;
+use crate::objects::{add_to_pool, admit, vouch};
+use crate::operation::{Cx, Page, Run, emit_event, list_page};
+use crate::pipeline_spec::Trigger;
+use crate::pipelines::{Purpose, Scheduler, Start};
+use crate::orgs::{AgentPolicy, load_team, require_org};
+use crate::repos::{Repo, RepoPolicy, branch_ref, require_repo};
+use crate::reviews::{Review, Verdict, VerdictKind, load_review, mark_landed, open_comments, verdicts};
+use crate::{PlatformError, PlatformService, operation};
+use oaktree_auth::{
+    AuthError, Caller, Identity, Land, Permissions, Permit, RepoName, RepoRef,
+    SecretPushScanner, audit_permit,
+};
+use oaktree_core::{Changeset, RepoPath};
+use oaktree_crypto::{ObjectId};
+use oaktree_derive::TreeStager;
+use oaktree_merge::{
+    Attachment, LandCandidate, LandOutcome, LandReceipt, LandRequest, LandedChangeset, MergeError,
+    PathConflict, touched_paths,
+};
+use oaktree_storage::Transaction;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+
+const LANDED: &str = "repo.landed";
+const CONTRIBUTIONS: &str = "repo.contributions";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Request,
+    Queue { batch: u64 },
+    Repair,
+}
+
+#[derive(Clone)]
+pub struct StackLanding {
+    pub org: String,
+    pub repo: String,
+    pub target_ref: String,
+    pub stack: Vec<Changeset>,
+    pub submitted_by: String,
+    pub via: Via,
+    pub review: Option<u64>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LandReport {
+    Landed {
+        receipt: LandReceipt,
+    },
+    AlreadyLanded {
+        changes: Vec<LandedChangeset>,
+    },
+    Ready {
+        onto: Option<ObjectId>,
+        needs_rebase: bool,
+        files_changed: usize,
+    },
+    Conflicted {
+        tip: Option<ObjectId>,
+        conflicts: Vec<PathConflict>,
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Contribution {
+    pub change: ObjectId,
+    pub actor: String,
+    pub sponsor: String,
+    pub model: Option<String>,
+    pub landed_by: String,
+    pub branch: String,
+    pub files: usize,
+    pub message: String,
+    pub landed_at_ns: i64,
+}
+
+fn blocked(reason: impl Into<String>) -> PlatformError {
+    PlatformError::Blocked(reason.into())
+}
+
+fn landed_place(repo_id: &str, target_ref: &str, id: &ObjectId) -> String {
+    format!("{repo_id}/{}/{target_ref}", id.to_hex())
+}
+
+pub fn landed_as(
+    tx: &mut Transaction,
+    repo_id: &str,
+    branch: &str,
+    submitted: &ObjectId,
+) -> Result<Option<ObjectId>, PlatformError> {
+    match branch_ref(branch) {
+        Ok(target) => Ok(tx.get(LANDED, &landed_place(repo_id, &target, submitted))?),
+        Err(_) => Ok(None),
+    }
+}
+
+fn already_landed(
+    tx: &mut Transaction,
+    repo_id: &str,
+    landing: &StackLanding,
+) -> Result<Option<Vec<LandedChangeset>>, PlatformError> {
+    let mut changes = Vec::with_capacity(landing.stack.len());
+    for changeset in &landing.stack {
+        let submitted_id = changeset.changeset_id();
+        let place = landed_place(repo_id, &landing.target_ref, &submitted_id);
+        match tx.get::<ObjectId>(LANDED, &place)? {
+            Some(landed_id) => changes.push(LandedChangeset {
+                submitted_id,
+                landed_id,
+            }),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(changes))
+}
+
+fn as_merge_error(error: PlatformError) -> MergeError {
+    match error {
+        PlatformError::Storage(inner) | PlatformError::Auth(AuthError::Storage(inner)) => {
+            inner.into()
+        }
+        PlatformError::Merge(inner) => inner,
+        other => MergeError::Refused(other.to_string()),
+    }
+}
+
+pub struct Examined {
+    pub permit: Permit<Land, RepoRef>,
+    pub repo: Repo,
+    pub comment_only: BTreeSet<RepoPath>,
+    pub candidates: Vec<LandCandidate>,
+}
+
+pub enum Examination {
+    Fine(Box<Examined>),
+    AlreadyLanded(Vec<LandedChangeset>),
+}
+
+struct Gate<'a> {
+    service: &'a PlatformService,
+    permit: &'a Permit<Land, RepoRef>,
+    landing: &'a StackLanding,
+    repo: &'a Repo,
+    now_ns: i64,
+}
+
+struct Approvals {
+    everyone: BTreeSet<String>,
+    people: BTreeSet<String>,
+}
+
+impl PlatformService {
+    pub fn examine(
+        &self,
+        caller: &Caller,
+        landing: &StackLanding,
+        now_ns: i64,
+    ) -> Result<Examination, PlatformError> {
+        self.catalog().look(|tx| {
+            let name = RepoName {
+                org: &landing.org,
+                repo: &landing.repo,
+            };
+            let permit = self.auth().authorize::<Land, RepoRef>(tx, caller, name, now_ns)?;
+            let repo = require_repo(tx, &permit.target().id)?;
+            if let Some(changes) = already_landed(tx, &repo.id, landing)? {
+                return Ok(Examination::AlreadyLanded(changes));
+            }
+            let gate = Gate {
+                service: self,
+                permit: &permit,
+                landing,
+                repo: &repo,
+                now_ns,
+            };
+            self.check_contents(tx, &permit, &landing.stack)?;
+            gate.check_secrets()?;
+            let comment_only = gate.comment_only_paths()?;
+            gate.check_rules(tx, &comment_only)?;
+            let candidates = gate.verify_authors(tx)?;
+            Ok(Examination::Fine(Box::new(Examined {
+                permit,
+                repo,
+                comment_only,
+                candidates,
+            })))
+        })
+    }
+
+    pub fn land(
+        &self,
+        caller: &Caller,
+        landing: &StackLanding,
+        now_ns: i64,
+    ) -> Result<LandReport, PlatformError> {
+        let Examined {
+            permit,
+            repo,
+            comment_only,
+            candidates,
+        } = match self.examine(caller, landing, now_ns)? {
+            Examination::Fine(examined) => *examined,
+            Examination::AlreadyLanded(changes) => {
+                return Ok(LandReport::AlreadyLanded { changes });
+            }
+        };
+        let request = LandRequest {
+            repo_ns: repo.id.clone(),
+            target_ref: landing.target_ref.clone(),
+            stack: candidates,
+            principal: permit.actor().to_string(),
+            landed_at_ns: now_ns,
+            dry_run: landing.dry_run,
+            attachment: Some(self.landing_attachment(caller, landing, comment_only, now_ns)),
+        };
+        let result = self
+            .landing()
+            .land_with_policy(request, &repo.policy.landing_policy());
+        Ok(match result {
+            Ok(LandOutcome::Landed(receipt)) => {
+                if let Some(first) = receipt.landed_stack.first() {
+                    let before = self.engine().position(&first.landed_id)?.parents;
+                    self.landings()
+                        .note(&repo.id, &landing.target_ref, before.first().copied());
+                }
+                LandReport::Landed { receipt }
+            }
+            Ok(LandOutcome::DryRunReady {
+                predicted_parent,
+                would_auto_rebase,
+                touched_paths,
+            }) => LandReport::Ready {
+                onto: predicted_parent,
+                needs_rebase: would_auto_rebase,
+                files_changed: touched_paths,
+            },
+            Ok(LandOutcome::Conflicted {
+                current_tip,
+                conflicts,
+                fence_violation,
+            }) => LandReport::Conflicted {
+                tip: current_tip,
+                conflicts: conflicts
+                    .into_iter()
+                    .filter(|conflict| permit.can_read(conflict.path()))
+                    .map(PathConflict::from_the_other_side)
+                    .collect(),
+                reason: fence_violation,
+            },
+            Err(MergeError::Refused(reason)) => {
+                match self.catalog().look(|tx| already_landed(tx, &repo.id, landing))? {
+                    Some(changes) => LandReport::AlreadyLanded { changes },
+                    None => return Err(blocked(reason)),
+                }
+            }
+            Err(other) => return Err(other.into()),
+        })
+    }
+
+    pub fn landing_attachment(
+        &self,
+        caller: &Caller,
+        landing: &StackLanding,
+        comment_only: BTreeSet<RepoPath>,
+        now_ns: i64,
+    ) -> Attachment {
+        let auth = Arc::clone(self.auth());
+        let engine = Arc::clone(self.engine());
+        let caller = caller.clone();
+        let landing = landing.clone();
+        Arc::new(move |tx, landed| {
+            let record = |tx: &mut Transaction| -> Result<(), PlatformError> {
+                let name = RepoName {
+                    org: &landing.org,
+                    repo: &landing.repo,
+                };
+                let permit = auth.authorize::<Land, RepoRef>(tx, &caller, name, now_ns)?;
+                let repo = require_repo(tx, &permit.target().id)?;
+                if already_landed(tx, &repo.id, &landing)?.is_some() {
+                    return Err(blocked("this was landed already"));
+                }
+                Rules {
+                    permit: &permit,
+                    landing: &landing,
+                    repo: &repo,
+                    now_ns,
+                }
+                .check(tx, &comment_only)?;
+                add_to_pool(tx, &repo.id, landed.objects, now_ns)?;
+                let ids = || landed.stack.iter().flat_map(|c| [c.submitted_id, c.landed_id]);
+                admit(tx, &repo.id, ids())?;
+                vouch(tx, &repo.id, ids())?;
+                record_contributions(tx, &permit, &landing, landed.stack, now_ns)?;
+                let Some(last) = landed.stack.last() else {
+                    return Ok(());
+                };
+                let mut text: String = landing
+                    .stack
+                    .iter()
+                    .map(|c| c.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(number) = landing.review {
+                    let review = mark_landed(tx, &repo.id, number, landed.stack, now_ns)?;
+                    text = format!("{text}\n{}\n{}", review.title, review.description);
+                    if let Via::Queue { batch } = landing.via {
+                        left_by_landing(tx, &repo.id, &landing.target_ref, batch, number)?;
+                    }
+                }
+                let step = LandingRecord {
+                    branch: landing.target_ref.clone(),
+                    head: last.landed_id,
+                    parent: landed.parent,
+                    changes: landed.stack.iter().map(|ids| ids.landed_id).collect(),
+                    review: landing.review,
+                    by: permit.actor().to_string(),
+                    at_ns: now_ns,
+                };
+                record_landing(tx, &repo.id, &step)?;
+                if landing.target_ref == format!("heads/{}", repo.default_branch) {
+                    close_referenced(tx, &repo.id, &text, last.landed_id, now_ns)?;
+                }
+                let detail = json!({
+                    "branch": landing.target_ref,
+                    "changes": landed.stack,
+                    "tree": landed.tree_id,
+                    "onto": landed.parent,
+                    "review": landing.review,
+                });
+                audit_permit(tx, &permit, "change.land", detail.clone(), now_ns)?;
+                emit_event(tx, &permit, "change.landed", detail, now_ns)?;
+                let before = match landed.parent {
+                    Some(parent) => Some(engine.derive_tree_manifest(&parent)?),
+                    None => None,
+                };
+                let mut scheduler = Scheduler {
+                    tx,
+                    cas: engine.cas(),
+                    auth: &auth,
+                };
+                scheduler.cancel_matching(
+                    &repo,
+                    |run| {
+                        run.trigger == Trigger::Land
+                            && run.purpose == Purpose::Check
+                            && run.branch == landing.target_ref
+                            && run.state == CheckState::Waiting
+                    },
+                    "a newer change replaced it",
+                    now_ns,
+                )?;
+                let start = Start {
+                    repo: &repo,
+                    change: last.landed_id,
+                    tree: landed.tree_id,
+                    trigger: Trigger::Land,
+                    branch: &landing.target_ref,
+                    landed: true,
+                    purpose: Purpose::Check,
+                    trusted: true,
+                    needs_approval: false,
+                    by: permit.actor(),
+                    now_ns,
+                };
+                scheduler.start_matching(&start, Some(&landed.tree_id), before.as_ref())?;
+                Ok(())
+            };
+            record(tx).map_err(as_merge_error)
+        })
+    }
+}
+
+fn record_contributions(
+    tx: &mut Transaction,
+    permit: &Permit<Land, RepoRef>,
+    landing: &StackLanding,
+    landed: &[LandedChangeset],
+    now_ns: i64,
+) -> Result<(), PlatformError> {
+    let repo_id = &permit.target().id;
+    for (changeset, ids) in landing.stack.iter().zip(landed) {
+        let place = landed_place(repo_id, &landing.target_ref, &ids.submitted_id);
+        tx.put(LANDED, &place, &ids.landed_id)?;
+        let mut seen = HashSet::new();
+        let contributors = changeset.decode_contributors()?;
+        let helpers = contributors
+            .iter()
+            .map(|c| &c.contribution)
+            .map(|c| (c.contributor_id.clone(), c.root_sponsor.clone(), c.model_id.clone()));
+        let own_model = permit
+            .agent()
+            .filter(|_| changeset.author == permit.actor())
+            .and_then(|agent| agent.model_id.clone());
+        let author = (changeset.author.clone(), permit.sponsor(), own_model);
+        for (actor, sponsor, model) in std::iter::once(author).chain(helpers) {
+            if !seen.insert(actor.clone()) {
+                continue;
+            }
+            let contribution = Contribution {
+                change: ids.landed_id,
+                actor: actor.clone(),
+                sponsor,
+                model,
+                landed_by: permit.actor().to_string(),
+                branch: landing.target_ref.clone(),
+                files: changeset.mutations.len(),
+                message: changeset.message.lines().next().unwrap_or_default().to_string(),
+                landed_at_ns: now_ns,
+            };
+            let place = format!("{repo_id}/{actor}/{now_ns:020}-{}", ids.landed_id.to_hex());
+            tx.put(CONTRIBUTIONS, &place, &contribution)?;
+        }
+    }
+    Ok(())
+}
+
+struct Rules<'a> {
+    permit: &'a Permit<Land, RepoRef>,
+    landing: &'a StackLanding,
+    repo: &'a Repo,
+    now_ns: i64,
+}
+
+impl Gate<'_> {
+    fn check_rules(
+        &self,
+        tx: &mut Transaction,
+        comment_only: &BTreeSet<RepoPath>,
+    ) -> Result<(), PlatformError> {
+        Rules {
+            permit: self.permit,
+            landing: self.landing,
+            repo: self.repo,
+            now_ns: self.now_ns,
+        }
+        .check(tx, comment_only)
+    }
+
+    fn verify_authors(&self, tx: &mut Transaction) -> Result<Vec<LandCandidate>, PlatformError> {
+        let mut candidates = Vec::with_capacity(self.landing.stack.len());
+        for changeset in &self.landing.stack {
+            let author_public_key = self.service.auth().verify_authorship(
+                tx,
+                &self.landing.submitted_by,
+                changeset,
+                self.repo.policy.signed_changes,
+                self.now_ns,
+            )?;
+            candidates.push(LandCandidate {
+                changeset: changeset.clone(),
+                author_public_key,
+            });
+        }
+        Ok(candidates)
+    }
+
+    fn check_secrets(&self) -> Result<(), PlatformError> {
+        let mut scanned = HashSet::new();
+        for changeset in &self.landing.stack {
+            for (path, mutation) in &changeset.mutations {
+                let Some((blob_id, _, _)) = mutation.file_entry() else {
+                    continue;
+                };
+                if !scanned.insert(blob_id) {
+                    continue;
+                }
+                let content = self.service.cas().get_blob_bytes(&blob_id)?;
+                let auth = self.service.auth();
+                let findings = SecretPushScanner::scan(auth, path.as_str(), &content);
+                let Some(first) = findings.first() else {
+                    continue;
+                };
+                let live: Vec<&str> = findings
+                    .iter()
+                    .filter_map(|finding| finding.live_token_id.as_deref())
+                    .collect();
+                if !self.landing.dry_run && !live.is_empty() {
+                    self.service.catalog().transact(|tx| -> Result<(), PlatformError> {
+                        for token_id in &live {
+                            auth.revoke_token(tx, token_id, self.now_ns)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                return Err(AuthError::SecretLeakBlocked(format!(
+                    "{} in {}:{}",
+                    first.kind, first.path, first.line_number
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn comment_only_paths(&self) -> Result<BTreeSet<RepoPath>, PlatformError> {
+        let rules = &self.repo.policy.path_approvals;
+        let mut found = BTreeSet::new();
+        if !rules.iter().any(|rule| rule.skip_comment_only) {
+            return Ok(found);
+        }
+        let Some(first) = self.landing.stack.first() else {
+            return Ok(found);
+        };
+        let base = match first.parents.first() {
+            Some(parent) => Some(self.service.engine().derive_tree_manifest(parent)?),
+            None => None,
+        };
+        let stager = TreeStager::new(self.service.cas());
+        let mut latest = BTreeMap::new();
+        for changeset in &self.landing.stack {
+            latest.extend(changeset.mutations.iter());
+        }
+        for (path, mutation) in latest {
+            let (Some(old), Some((new, mode, _))) =
+                (stager.file_at(base.as_ref(), path)?, mutation.file_entry())
+            else {
+                continue;
+            };
+            let same_logic = old.mode == mode
+                && only_comments_changed(
+                    path,
+                    &stager.blob_bytes(&old.blob_id)?,
+                    &stager.blob_bytes(&new)?,
+                );
+            if same_logic {
+                found.insert(path.clone());
+            }
+        }
+        Ok(found)
+    }
+}
+
+impl Rules<'_> {
+    fn check(
+        &self,
+        tx: &mut Transaction,
+        comment_only: &BTreeSet<RepoPath>,
+    ) -> Result<(), PlatformError> {
+        let touched = touched_paths(&self.landing.stack);
+        self.permit.check_writable(&touched)?;
+        if self.landing.via == Via::Repair {
+            return Ok(());
+        }
+        self.check_leases(tx, &touched)?;
+        if !self.repo.is_protected(&self.landing.target_ref) {
+            return Ok(());
+        }
+        let direct = self.landing.via == Via::Request;
+        if direct && self.repo.policy.merge_queue {
+            return Err(blocked(
+                "changes reach this branch through its merge queue; use 'review queue'",
+            ));
+        }
+        let review = match self.landing.review {
+            Some(number) => Some(load_review(tx, &self.repo.id, number)?),
+            None => None,
+        };
+        self.check_approvals(tx, review.as_ref(), &touched, comment_only)?;
+        let head = self
+            .landing
+            .stack
+            .last()
+            .ok_or_else(|| PlatformError::Validation("nothing to land".to_string()))?;
+        if direct && self.repo.policy.checks_before_landing {
+            require_passed(
+                tx,
+                &self.repo.id,
+                &head.changeset_id(),
+                &self.repo.policy.required_checks,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_leases(
+        &self,
+        tx: &mut Transaction,
+        touched: &BTreeSet<RepoPath>,
+    ) -> Result<(), PlatformError> {
+        let paths: Vec<RepoPath> = touched.iter().cloned().collect();
+        let actor = self.permit.actor();
+        match blocking_lease(tx, &self.repo.id, actor, &paths, self.now_ns)? {
+            Some(lease) => Err(PlatformError::Conflict(format!(
+                "'{}' holds these paths for: {}",
+                lease.holder, lease.objective
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn authors(&self, review: &Review) -> Result<BTreeSet<String>, PlatformError> {
+        let mut authors = BTreeSet::from([review.author.clone()]);
+        for changeset in &self.landing.stack {
+            authors.insert(changeset.author.clone());
+            for contributor in changeset.decode_contributors()? {
+                authors.insert(contributor.contribution.contributor_id);
+            }
+        }
+        Ok(authors)
+    }
+
+    fn gather_approvals(
+        &self,
+        tx: &mut Transaction,
+        review: &Review,
+        agents: &AgentPolicy,
+    ) -> Result<Approvals, PlatformError> {
+        let head = review.head()?;
+        let mut approvals = Approvals {
+            everyone: BTreeSet::new(),
+            people: BTreeSet::new(),
+        };
+        let authors = self.authors(review)?;
+        for verdict in verdicts(tx, &self.repo.id, review.number)? {
+            if verdict.head != head {
+                continue;
+            }
+            match verdict.kind {
+                VerdictKind::RequestChanges => {
+                    return Err(blocked(format!("'{}' requested changes", verdict.reviewer)));
+                }
+                VerdictKind::Approve => {}
+            }
+            let counts = !authors.contains(&verdict.reviewer)
+                && is_independent(&verdict, review, &self.repo.policy, agents)
+                && self.may_still_approve(tx, &verdict)?;
+            if counts {
+                if verdict.is_person {
+                    approvals.people.insert(verdict.reviewer.clone());
+                }
+                approvals.everyone.insert(verdict.reviewer);
+            }
+        }
+        Ok(approvals)
+    }
+
+    fn may_still_approve(
+        &self,
+        tx: &mut Transaction,
+        verdict: &Verdict,
+    ) -> Result<bool, PlatformError> {
+        let who = Identity {
+            subject: &verdict.subject,
+            agent: verdict.agent.as_ref(),
+            via_installation: None,
+        };
+        let grant = grant_on_repo(tx, &who, self.repo)?;
+        Ok(grant.permissions.contains(Permissions::APPROVE))
+    }
+
+    fn check_approvals(
+        &self,
+        tx: &mut Transaction,
+        review: Option<&Review>,
+        touched: &BTreeSet<RepoPath>,
+        comment_only: &BTreeSet<RepoPath>,
+    ) -> Result<(), PlatformError> {
+        let policy = &self.repo.policy;
+        let agents = require_org(tx, &self.repo.org_id)?.agent_policy;
+        let approvals = match review {
+            Some(review) => {
+                let landing: Vec<ObjectId> =
+                    self.landing.stack.iter().map(Changeset::changeset_id).collect();
+                if review.latest()?.changes != landing {
+                    return Err(PlatformError::Conflict(
+                        "the review changed while it was landing; look at it again".to_string(),
+                    ));
+                }
+                if policy.resolve_comments_first
+                    && open_comments(tx, &self.repo.id, review.number)? > 0
+                {
+                    return Err(blocked("some review comments are not resolved"));
+                }
+                self.gather_approvals(tx, review, &agents)?
+            }
+            None => Approvals {
+                everyone: BTreeSet::new(),
+                people: BTreeSet::new(),
+            },
+        };
+        let needed = policy
+            .approvals_needed
+            .max(usize::from(policy.independent_reviewer));
+        if approvals.everyone.len() < needed {
+            return Err(blocked(format!(
+                "this needs {needed} approvals and has {}",
+                approvals.everyone.len()
+            )));
+        }
+        let fenced = touched
+            .iter()
+            .find(|path| policy.fenced_paths.iter().any(|fence| path.matches_prefix(fence)));
+        if let Some(path) = fenced
+            && agents.fenced_paths_need_person
+            && approvals.people.is_empty()
+        {
+            return Err(blocked(format!("'{path}' is fenced and needs a person's approval")));
+        }
+        for rule in &policy.path_approvals {
+            let applies = touched.iter().any(|path| {
+                path.matches_prefix(&rule.path)
+                    && !(rule.skip_comment_only && comment_only.contains(path))
+            });
+            if !applies {
+                continue;
+            }
+            let mut eligible = BTreeSet::new();
+            for approver in &rule.approvers {
+                match approver.strip_prefix("team:") {
+                    Some(team) => eligible.extend(
+                        load_team(tx, &self.repo.org_id, team)?
+                            .into_iter()
+                            .flat_map(|team| team.members),
+                    ),
+                    None => {
+                        eligible.insert(approver.clone());
+                    }
+                }
+            }
+            let pool = if rule.person_required {
+                &approvals.people
+            } else {
+                &approvals.everyone
+            };
+            let given = eligible.intersection(pool).count();
+            if given < rule.needed {
+                return Err(blocked(format!(
+                    "changes under '{}' need {} approvals from {} and have {given}",
+                    rule.path,
+                    rule.needed,
+                    rule.approvers.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_independent(
+    verdict: &Verdict,
+    review: &Review,
+    policy: &RepoPolicy,
+    agents: &AgentPolicy,
+) -> bool {
+    let agent_involved = verdict.agent.is_some() || review.by_agent;
+    let must_differ = policy.independent_reviewer
+        || (agents.approvals_need_other_sponsor && agent_involved);
+    !must_differ || verdict.subject.key() != review.sponsor
+}
+
+operation! {
+    "change.land" Post "/v1/repos/{org}/{repo}/landings"
+    "Land uploaded changes on a branch, rebasing them if needed"
+    struct LandChanges {
+        branch: String,
+        #[schemars(description = "Change ids, oldest first")]
+        changes: Vec<ObjectId>,
+    }
+    repo Land => LandReport, ByItself
+}
+
+impl Run for LandChanges {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<LandReport, PlatformError> {
+        let repo_id = cx.target().id.clone();
+        let landing = StackLanding {
+            org: self.org.clone(),
+            repo: self.repo.clone(),
+            target_ref: branch_ref(&self.branch)?,
+            stack: cx.service.load_stack(cx.tx, &repo_id, &self.changes)?,
+            submitted_by: cx.actor().to_string(),
+            via: Via::Request,
+            review: None,
+            dry_run: cx.dry_run,
+        };
+        cx.service.land(cx.caller, &landing, cx.now_ns)
+    }
+}
+
+operation! {
+    "contribution.list" Get "/v1/repos/{org}/{repo}/contributions"
+    "See what a person or agent has landed"
+    struct ListContributions {
+        #[schemars(description = "An account, or an agent and everything it started")]
+        actor: String,
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    }
+    repo ReadRepo => Page<Contribution>
+}
+
+impl Run for ListContributions {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Contribution>, PlatformError> {
+        let prefix = format!("{}/{}/", cx.target().id, self.actor);
+        list_page(
+            cx.tx,
+            CONTRIBUTIONS,
+            &prefix,
+            self.after.as_deref(),
+            self.limit,
+            |_: &Contribution| true,
+        )
+    }
+}

@@ -1,0 +1,308 @@
+mod support;
+
+use oaktree_platform::egress::{Egress, Inbound, Outbound};
+use oaktree_platform::webhooks::verify_delivery;
+use oaktree_platform::{ErrorKind, Settings};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use support::runner::runner;
+use support::{Any, Person, TestResult, World, kind_of};
+
+const PROJECT: &str = "[pipelines.ship]\non = ['deploy']\n[pipelines.ship.jobs.go]\nrun = ['./deploy']\n";
+
+struct Receiver {
+    status: AtomicU16,
+    got: Mutex<Vec<Outbound>>,
+}
+
+impl Egress for Receiver {
+    fn send(&self, request: Outbound) -> Result<Inbound, String> {
+        self.got.lock().map_err(|e| e.to_string())?.push(request);
+        Ok(Inbound {
+            status: self.status.load(Ordering::Relaxed),
+            headers: Vec::new(),
+            body: b"thanks".to_vec(),
+        })
+    }
+}
+
+struct Shop {
+    world: World,
+    ana: Person,
+    ben: Person,
+    inbox: Arc<Receiver>,
+}
+
+fn at(extra: Value) -> Value {
+    let mut all = json!({ "org": "acme", "repo": "app" });
+    if let (Value::Object(all), Value::Object(extra)) = (&mut all, extra) {
+        all.extend(extra);
+    }
+    all
+}
+
+fn shop() -> Any<Shop> {
+    let inbox = Arc::new(Receiver {
+        status: AtomicU16::new(200),
+        got: Mutex::new(Vec::new()),
+    });
+    let world = World::with_egress(Settings::default(), inbox.clone())?;
+    let ana = world.person("ana")?;
+    let ben = world.person("ben")?;
+    world.call(&ana, "org.create", json!({ "slug": "acme" }))?;
+    world.call(&ana, "repo.create", json!({ "org": "acme", "name": "app" }))?;
+    world.call(&ana, "member.set", json!({ "org": "acme", "account": "ben", "role": "owner" }))?;
+    let invited = world.call(&ben, "invitation.list", json!({}))?;
+    let org = &invited["items"][0]["org_id"];
+    world.call(&ben, "invitation.answer", json!({ "org_id": org, "accept": true }))?;
+    Ok(Shop {
+        world,
+        ana,
+        ben,
+        inbox,
+    })
+}
+
+impl Shop {
+    fn landed(&self, parent: Option<&str>, text: &str) -> Any<String> {
+        let parent = parent.map(str::parse).transpose()?;
+        let files = [("oak.toml", Some(PROJECT)), ("app.txt", Some(text))];
+        let change = self.world.change(&self.ana, "acme", "app", parent, &files)?;
+        let land = at(json!({ "branch": "main", "changes": [change] }));
+        self.world.call(&self.ana, "change.land", land)?;
+        Ok(change.to_hex())
+    }
+
+    fn deploy(&self, change: &str) -> Any<Value> {
+        let input = at(json!({ "environment": "live", "revision": change }));
+        Ok(self.world.call(&self.ana, "deployment.start", input)?)
+    }
+
+    fn shown(&self, number: &Value) -> Any<Value> {
+        Ok(self.world.call(&self.ana, "deployment.get", at(json!({ "number": number })))?)
+    }
+
+    fn report(&self, number: &Value, percent: u8, problem: Option<&str>) -> Any<Value> {
+        let input = at(json!({ "number": number, "percent": percent, "problem": problem }));
+        Ok(self.world.call(&self.ana, "deployment.report", input)?)
+    }
+
+    fn deliver(&self) -> Any<usize> {
+        self.world.service.collect_webhook_news(self.world.now())?;
+        Ok(self.world.service.send_due_webhooks(self.world.now())?)
+    }
+
+    fn inbox_size(&self) -> usize {
+        self.inbox.got.lock().map_or(0, |got| got.len())
+    }
+}
+
+#[test]
+fn webhooks_are_signed_retried_and_can_be_sent_again() -> TestResult {
+    let shop = shop()?;
+    let Shop { world, ana, .. } = &shop;
+    let bad = at(json!({ "url": "https://169.254.169.254/x", "events": ["*"] }));
+    assert_eq!(kind_of(world.call(ana, "webhook.set", bad)), Some(ErrorKind::Invalid));
+    let hook = at(json!({ "url": "https://hooks.example.com/x", "events": ["change.*"] }));
+    let hook = world.call(ana, "webhook.set", hook)?;
+
+    shop.inbox.status.store(503, Ordering::Relaxed);
+    shop.landed(None, "one")?;
+    assert_eq!(shop.deliver()?, 1);
+    assert_eq!(shop.deliver()?, 0, "it must wait before trying again");
+    world.advance(120);
+    shop.inbox.status.store(204, Ordering::Relaxed);
+    assert_eq!(shop.deliver()?, 1);
+    world.advance(600);
+    assert_eq!(shop.deliver()?, 0, "an accepted delivery was sent again");
+
+    let sent = shop.inbox.got.lock().map_err(|e| e.to_string())?.pop().ok_or("nothing came")?;
+    let header = |name: &str| {
+        let found = sent.headers.iter().find(|(held, _)| held == name);
+        found.map(|(_, value)| value.clone()).unwrap_or_default()
+    };
+    assert_eq!(header("oak-event"), "change.landed");
+    let key = world.service.keys().public_key();
+    let when = header("oak-timestamp").parse()?;
+    let (delivery, signature) = (header("oak-delivery"), header("oak-signature"));
+    verify_delivery(&key, when, &delivery, &sent.body, &signature)?;
+    assert!(verify_delivery(&key, when + 1, &delivery, &sent.body, &signature).is_err());
+    assert!(verify_delivery(&key, when, &delivery, b"{}", &signature).is_err());
+
+    let list = at(json!({ "id": hook["id"] }));
+    let page = world.call(ana, "webhook.deliveries", list)?;
+    assert_eq!(page["items"][0]["state"], "delivered");
+    assert_eq!(page["items"][0]["attempts"], 2);
+    let event = page["items"][0]["event"].clone();
+    let again = at(json!({ "id": hook["id"], "event": event }));
+    world.call(ana, "webhook.replay", again)?;
+    assert_eq!(shop.deliver()?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_webhook_that_never_answers_is_switched_off() -> TestResult {
+    let mut shop = shop()?;
+    let Shop { world, ana, .. } = &shop;
+    let hook = at(json!({ "url": "https://hooks.example.com/x", "events": ["change.*"] }));
+    world.call(ana, "webhook.set", hook)?;
+    shop.inbox.status.store(500, Ordering::Relaxed);
+    let mut tip = shop.landed(None, "0")?;
+    for round in 1..8 {
+        shop.deliver()?;
+        shop.world.advance(12 * 3600);
+        shop.world.renew(&mut shop.ana)?;
+        tip = shop.landed(Some(&tip), &round.to_string())?;
+    }
+    shop.deliver()?;
+    let Shop { world, ana, .. } = &shop;
+    let hooks = world.call(ana, "webhook.list", at(json!({})))?;
+    assert_eq!(hooks["items"][0]["active"], false);
+    let before = shop.inbox_size();
+    world.advance(60);
+    shop.landed(Some(&tip), "last")?;
+    shop.deliver()?;
+    assert_eq!(shop.inbox_size(), before);
+    Ok(())
+}
+
+#[test]
+fn a_bad_wave_rolls_back_to_what_was_live() -> TestResult {
+    let shop = shop()?;
+    let Shop { world, ana, .. } = &shop;
+    let goals = json!({ "max_error_rate": 0.01, "max_p99_ms": 200.0, "min_samples": 100 });
+    let rules = json!({ "branches": ["main"], "waves": [10, 100], "goals": goals });
+    world.call(ana, "environment.set", at(json!({ "name": "live", "rules": rules })))?;
+    let one = shop.landed(None, "one")?;
+    let two = shop.landed(Some(&one), "two")?;
+    let healthy = |number: &Value, error_rate: f64| {
+        let input = json!({
+            "number": number, "samples": 200, "error_rate": error_rate, "p99_ms": 20.0,
+        });
+        world.call(ana, "deployment.report_metrics", at(input))
+    };
+
+    let first = shop.deploy(&one)?["number"].clone();
+    assert!(shop.report(&first, 100, None).is_err(), "a wave was skipped");
+    assert_eq!(shop.report(&first, 10, None)?["state"], "watching");
+    assert_eq!(healthy(&first, 0.0)?["percent"], 100);
+    assert_eq!(shop.report(&first, 100, None)?["state"], "live");
+
+    let second = shop.deploy(&two)?["number"].clone();
+    assert!(shop.deploy(&two).is_err(), "two deployments ran at once");
+    shop.report(&second, 10, None)?;
+    let bad = healthy(&second, 0.2)?;
+    assert_eq!(bad["state"], "rolled_back");
+    let back = bad["by"].clone();
+    let restoring = shop.shown(&back)?;
+    assert_eq!((&restoring["restores"], &restoring["change"]), (&first, &json!(one)));
+    assert_eq!(shop.report(&back, 100, None)?["state"], "live");
+    assert_eq!(shop.shown(&first)?["state"], "superseded");
+
+    let never = world.call(ana, "deployment.roll_back", at(json!({ "number": second })));
+    assert_eq!(kind_of(never), Some(ErrorKind::Forbidden));
+    let third = shop.deploy(&two)?["number"].clone();
+    shop.report(&third, 10, None)?;
+    healthy(&third, 0.0)?;
+    shop.report(&third, 100, None)?;
+    assert!(shop.deploy(&one).is_err(), "an older change replaced a newer one");
+    let late = healthy(&third, 0.5)?;
+    assert_eq!(late["state"], "rolled_back", "trouble after going live is ignored");
+    Ok(())
+}
+
+#[test]
+fn a_pipeline_deploys_after_someone_else_agrees() -> TestResult {
+    let shop = shop()?;
+    let Shop { world, ana, ben, .. } = &shop;
+    let rules = json!({ "pipeline": "ship", "approvals_needed": 1 });
+    world.call(ana, "environment.set", at(json!({ "name": "live", "rules": rules })))?;
+    let one = shop.landed(None, "one")?;
+    let worker = runner(world, ana, "w", false)?;
+    let started = shop.deploy(&one)?;
+    assert_eq!(started["state"], "waiting_for_approval");
+    assert!(worker.lease(world)?.is_none());
+    let number = at(json!({ "number": started["number"] }));
+    let own = world.call(ana, "deployment.approve", number.clone());
+    assert_eq!(kind_of(own), Some(ErrorKind::Forbidden));
+    world.call(ben, "deployment.approve", number)?;
+
+    let job = worker.need(world)?;
+    assert_eq!(job.env["OAK_ENVIRONMENT"], "live");
+    assert_eq!(job.env["OAK_DEPLOY_PERCENT"], "100");
+    let claimed = shop.report(&started["number"], 100, None);
+    assert!(claimed.is_err(), "a claim was believed over the pipeline");
+    worker.end(world, &job, 0)?;
+    assert_eq!(shop.shown(&started["number"])?["state"], "live");
+    Ok(())
+}
+
+#[test]
+fn previews_live_side_by_side_and_expire() -> TestResult {
+    let mut shop = shop()?;
+    let Shop { world, ana, .. } = &shop;
+    let rules = json!({ "pipeline": "ship", "lifetime_seconds": 3600 });
+    world.call(ana, "environment.set", at(json!({ "name": "live", "rules": rules })))?;
+    let one = shop.landed(None, "one")?;
+    let worker = runner(world, ana, "w", false)?;
+    for slot in ["a", "b"] {
+        let input = json!({ "environment": "live", "revision": one, "slot": slot });
+        world.call(ana, "deployment.start", at(input))?;
+        let job = worker.need(world)?;
+        worker.end(world, &job, 0)?;
+    }
+    let live = at(json!({ "live": true }));
+    let shown = world.call(ana, "deployment.list", live.clone())?;
+    assert_eq!(shown["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(world.service.remove_expired_previews(world.now())?, 0);
+    world.advance(4000);
+    assert_eq!(world.service.remove_expired_previews(world.now())?, 2);
+    shop.world.renew(&mut shop.ana)?;
+    let Shop { world, ana, .. } = &shop;
+    let worker = runner(world, ana, "x", false)?;
+    let job = worker.need(world)?;
+    assert_eq!(job.env["OAK_DEPLOY_ACTION"], "remove");
+    worker.end(world, &job, 0)?;
+    Ok(())
+}
+
+#[test]
+fn guarded_operations_need_a_second_person() -> TestResult {
+    let shop = shop()?;
+    let Shop { world, ana, ben, .. } = &shop;
+    let guard = json!({ "org": "acme", "second_person": ["repo.set_policy"] });
+    world.call(ana, "org.update", guard)?;
+    let policy = json!({ "approvals_needed": 2 });
+    let change = at(json!({ "policy": policy }));
+    let alone = world.call(ana, "repo.set_policy", change.clone());
+    assert_eq!(kind_of(alone), Some(ErrorKind::Forbidden));
+    let undo = world.call(ana, "org.update", json!({ "org": "acme", "second_person": [] }));
+    assert_eq!(kind_of(undo), Some(ErrorKind::Forbidden));
+
+    let ask = json!({
+        "org": "acme", "operation": "repo.set_policy", "input": change, "reason": "safer",
+    });
+    let proposal = world.call(ana, "proposal.create", ask)?;
+    let approve = json!({ "org": "acme", "number": proposal["number"] });
+    let own = world.call(ana, "proposal.approve", approve.clone());
+    assert_eq!(kind_of(own), Some(ErrorKind::Forbidden));
+    let outsider = world.person("eve")?;
+    let unseen = world.call(&outsider, "proposal.approve", approve.clone());
+    assert_eq!(kind_of(unseen), Some(ErrorKind::NotFound));
+    let done = world.call(ben, "proposal.approve", approve.clone())?;
+    assert_eq!(done["proposal"]["state"], "done");
+    let repo = world.call(ana, "repo.get", at(json!({})))?;
+    assert_eq!(repo["policy"]["approvals_needed"], 2);
+    let twice = world.call(ben, "proposal.approve", approve);
+    assert_eq!(kind_of(twice), Some(ErrorKind::Conflict));
+
+    world.call(ben, "org.create", json!({ "slug": "other" }))?;
+    let elsewhere = json!({
+        "org": "acme", "operation": "org.update",
+        "input": { "org": "other", "display_name": "x" }, "reason": "x",
+    });
+    let crossing = world.call(ben, "proposal.create", elsewhere);
+    assert_eq!(kind_of(crossing), Some(ErrorKind::Forbidden));
+    Ok(())
+}

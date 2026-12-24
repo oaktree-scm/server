@@ -1,0 +1,210 @@
+use http::Method;
+use oaktree_client::{Call, Client, ClientError, Identity, Options, Transport};
+use oaktree_protocol::{FetchRequest, WantedObject};
+use oaktree_testing::{Any, Bench, Server};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+fn status<T>(result: Result<T, ClientError>) -> Option<u16> {
+    result.err().and_then(|error| error.status())
+}
+
+async fn travel(transport: Transport) -> Any<()> {
+    let server = Server::start().await?;
+    let mut ana = server.person("ana").await?;
+    ana.client = server.client("ana", &ana.key, transport)?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app", "visibility": "public" })).await?;
+    let bench = Bench::default();
+    let big: Vec<u8> = (0..20_000_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let files: [(&str, Option<&[u8]>); 2] = [("big.bin", Some(&big)), ("a b/ü.txt", Some(b"hi\n"))];
+    let made = bench.change("ana", &ana.key, None, &files, "Add files")?;
+    let ids: Vec<_> = made.frames.iter().map(|frame| frame.id).collect();
+    assert_eq!(ana.client.missing_objects("ana", "app", &ids).await?.len(), ids.len());
+    let change = made.id;
+    let landed = ana.land("ana", "app", made).await?;
+    assert_eq!(landed, change);
+    assert!(ana.client.missing_objects("ana", "app", &ids).await?.is_empty());
+
+    let guest = server.visitor(transport)?;
+    let read = json!({ "org": "ana", "repo": "app", "revision": "main", "path": "a b/ü.txt" });
+    assert_eq!(guest.ask::<Value>("file.read", read).await?["text"], "hi\n");
+    let mut got = Vec::new();
+    let request = FetchRequest {
+        change: Some(landed),
+        objects: ids.iter().map(|id| WantedObject { id: *id, path: None }).collect(),
+        with_contents: false,
+        held: Vec::new(),
+    };
+    guest
+        .fetch_objects("ana", "app", &request, |frames| {
+            got.extend(frames.iter().map(|frame| frame.id));
+            Ok(())
+        })
+        .await?;
+    assert_eq!(got.len(), ids.len());
+    let mut call = Call::get("/v1/repos/ana/app/raw/big.bin");
+    let whole = guest.send(call).await?;
+    let etag = whole.headers["etag"].to_str()?.to_string();
+    assert!(whole.read(big.len()).await? == big);
+    call = Call::get("/v1/repos/ana/app/raw/big.bin?revision=main");
+    call.headers.push(("range", "bytes=10000000-15000000".to_string()));
+    let part = guest.send(call).await?;
+    assert_eq!(part.status.as_u16(), 206);
+    assert!(part.read(big.len()).await? == big[10_000_000..=15_000_000]);
+    call = Call::get("/v1/repos/ana/app/raw/big.bin");
+    call.headers.push(("if-none-match", etag));
+    assert_eq!(status(guest.send(call).await), Some(304));
+    server.node.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_travel_over_http2() -> Any<()> {
+    travel(Transport::Http2).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_travel_over_http3() -> Any<()> {
+    travel(Transport::Http3).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mistakes_get_clear_answers() -> Any<()> {
+    let server = Server::start_with(|config| config.limits.json_bytes = 10_000).await?;
+    let ana = server.person("ana").await?;
+    let guest = server.visitor(Transport::Http2)?;
+    let at = json!({ "org": "ana", "name": "app" });
+    assert_eq!(status(guest.ask::<Value>("repo.create", at.clone()).await), Some(401));
+    let dry = Options { dry_run: true };
+    ana.client.call("repo.create", at.clone(), &dry).await?;
+    let get = json!({ "org": "ana", "repo": "app" });
+    assert_eq!(status(ana.ask("repo.get", get.clone()).await), Some(404));
+
+    let body = at.to_string();
+    let mut again = Vec::new();
+    for _ in 0..2 {
+        let mut call = Call::post("/v1/orgs/ana/repos", "application/json", r#"{"name":"app"}"#);
+        call.headers.push(("x-oak-idempotency-key", "same".to_string()));
+        again.push(ana.client.send(call).await?.read(100_000).await?);
+    }
+    assert_eq!(again[0], again[1]);
+    assert_eq!(status(guest.ask::<Value>("repo.get", get).await), Some(404));
+
+    let send = async |method: Method, path: &str, kind: &str, body: String| {
+        let call = Call {
+            method,
+            ..Call::post(path, kind, body)
+        };
+        status(ana.client.send(call).await)
+    };
+    let json = "application/json";
+    let none = String::new;
+    assert_eq!(send(Method::GET, "/v1/nothing", json, none()).await, Some(404));
+    assert_eq!(send(Method::DELETE, "/v1/operations", json, none()).await, Some(405));
+    assert_eq!(send(Method::GET, "/v1/repos/ana/app?org=eve", json, none()).await, Some(400));
+    assert_eq!(send(Method::GET, "/v1/repos/ana/app?nope=1", json, none()).await, Some(400));
+    let repos = "/v1/orgs/ana/repos";
+    assert_eq!(send(Method::POST, repos, json, body).await, Some(400));
+    assert_eq!(send(Method::POST, repos, json, "{".to_string()).await, Some(400));
+    assert_eq!(send(Method::POST, repos, "text/plain", "{}".to_string()).await, Some(400));
+    let long = format!("{{\"name\":\"{}\"}}", "x".repeat(20_000));
+    assert_eq!(send(Method::POST, repos, json, long).await, Some(413));
+    let pack = "application/x-oak-pack";
+    let objects = "/v1/repos/ana/app/objects";
+    assert_eq!(send(Method::POST, objects, pack, "junk".to_string()).await, Some(400));
+
+    let session = ana.client.session().ok_or("no session")?;
+    let thief = Identity::Token {
+        token: session.token,
+        key: None,
+    };
+    let thief = Client::new(&server.url, &server.roots, Transport::Http2, thief)?;
+    assert_eq!(status(thief.ask::<Value>("account.show", json!({})).await), Some(401));
+    server.node.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_keeps_everything_and_one_operator() -> Any<()> {
+    let server = Server::start().await?;
+    let olga = server.operator("olga").await?;
+    olga.ask("account.list", json!({})).await?;
+    let second = server.operator("eve").await;
+    assert!(second.is_err());
+    olga.ask("repo.create", json!({ "org": "olga", "name": "app" })).await?;
+    let made = Bench::default().change("olga", &olga.key, None, &[("a", Some(b"1\n"))], "One")?;
+    let landed = olga.land("olga", "app", made).await?;
+    let server = server.restart().await?;
+    assert!(server.node.operator_code.is_none());
+    let olga = server.client("olga", &olga.key, Transport::Http2)?;
+    let at = json!({ "org": "olga", "repo": "app", "revision": "main" });
+    let resolved: Value = olga.ask("ref.get", at).await?;
+    assert_eq!(resolved, landed.to_hex());
+    server.node.stop().await;
+    Ok(())
+}
+
+async fn next_line(reply: &mut oaktree_client::Reply, held: &mut Vec<u8>) -> Any<Value> {
+    loop {
+        if let Some(end) = held.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = held.drain(..=end).collect();
+            return Ok(serde_json::from_slice(&line)?);
+        }
+        let part = tokio::time::timeout(Duration::from_secs(10), reply.next()).await??;
+        held.extend_from_slice(&part.ok_or("the stream ended")?);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watchers_hear_news_until_they_lose_access() -> Any<()> {
+    let server = Server::start().await?;
+    let (ana, ben) = (server.person("ana").await?, server.person("ben").await?);
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
+    let path = "/v1/watch?org=ana&repo=app";
+    assert_eq!(status(ben.client.send(Call::get(path)).await), Some(404));
+    let role = |role: Value| json!({ "org": "ana", "repo": "app", "account": "ben", "role": role });
+    ana.ask("collaborator.set", role(json!("read"))).await?;
+    let mut stream = ben.client.send(Call::get(path)).await?;
+    let mut held = Vec::new();
+    assert!(next_line(&mut stream, &mut held).await?["seen"].is_u64());
+    let issue = json!({ "org": "ana", "repo": "app", "title": "Fix it" });
+    ana.ask("issue.create", issue).await?;
+    let event = next_line(&mut stream, &mut held).await?;
+    assert_eq!((&event["kind"], &event["detail"]["title"]), (&json!("issue.opened"), &json!("Fix it")));
+    next_line(&mut stream, &mut held).await?;
+    ana.ask("collaborator.set", role(Value::Null)).await?;
+    let last = next_line(&mut stream, &mut held).await?;
+    assert_eq!(last["error"]["kind"], "not_found");
+    assert!(stream.next().await?.is_none());
+    server.node.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_moves_between_servers_that_trust_each_other() -> Any<()> {
+    let (old, new) = tokio::try_join!(Server::start(), Server::start())?;
+    let ana = old.person("ana").await?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
+    let made = Bench::default().change("ana", &ana.key, None, &[("a", Some(b"1\n"))], "One")?;
+    let landed = ana.land("ana", "app", made).await?;
+    let archive = ana.client.send(Call::get("/v1/repos/ana/app/archive")).await?;
+    let archive = archive.read(100 << 20).await?;
+    let olga = new.operator("olga").await?;
+    let import = async |body: Vec<u8>| {
+        let path = "/v1/orgs/olga/archives?name=moved";
+        olga.client.send(Call::post(path, "application/x-oak-archive", body)).await
+    };
+    assert_eq!(status(import(archive.clone()).await), Some(403));
+    let about: Value = old.visitor(Transport::Http2)?.ask("server.info", json!({})).await?;
+    let trust = json!({ "name": "old", "public_key": about["signing_keys"][0] });
+    olga.ask("server.trust", trust).await?;
+    let mut damaged = archive.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    assert!(import(damaged).await.is_err());
+    import(archive).await?;
+    let at = json!({ "org": "olga", "repo": "moved", "revision": "main" });
+    assert_eq!(olga.ask("ref.get", at).await?, landed.to_hex());
+    tokio::join!(old.node.stop(), new.node.stop());
+    Ok(())
+}

@@ -1,0 +1,32 @@
+[package]
+name = "oaktree-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+globset = { workspace = true }
+hex = { workspace = true }
+oaktree-auth = { path = "../oaktree-auth" }
+oaktree-core = { path = "../oaktree-core" }
+oaktree-crypto = { path = "../oaktree-crypto" }
+oaktree-derive = { path = "../oaktree-derive" }
+oaktree-merge = { path = "../oaktree-merge" }
+oaktree-storage = { path = "../oaktree-storage" }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+oaktree-cluster = { path = "../oaktree-cluster" }
+tokio = { workspace = true }
+smallvec = { workspace = true }
+tempfile = { workspace = true }

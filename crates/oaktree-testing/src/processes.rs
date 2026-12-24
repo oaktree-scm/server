@@ -1,0 +1,181 @@
+use crate::{Any, Person, free_address};
+use oaktree_client::{Client, Identity, Transport};
+use oaktree_crypto::{HybridKeypair, TrustedRoots};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TIME_TO_START: Duration = Duration::from_secs(30);
+
+pub struct Process {
+    pub dir: PathBuf,
+    pub listen: SocketAddr,
+    pub metrics: SocketAddr,
+    binary: PathBuf,
+    running: Mutex<Option<Child>>,
+}
+
+pub struct Processes {
+    pub nodes: Vec<Process>,
+    dir: tempfile::TempDir,
+}
+
+pub struct Shape<'a> {
+    pub nodes: usize,
+    pub shards: usize,
+    pub settings: &'a str,
+}
+
+impl Process {
+    pub fn command(&self, words: &[&str]) -> Command {
+        let mut command = Command::new(&self.binary);
+        command.args(words).arg("--config").arg(self.dir.join("oak.toml"));
+        command
+    }
+
+    pub fn output(&self, words: &[&str]) -> Any<Output> {
+        let output = self.command(words).output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(output)
+    }
+
+    pub fn start(&self) -> Any<()> {
+        let log = std::fs::File::options().create(true).append(true).open(self.dir.join("log"))?;
+        let process = self.command(&["run"]).stdout(Stdio::null()).stderr(log).spawn()?;
+        *self.running.lock().map_err(|_| "poisoned")? = Some(process);
+        Ok(())
+    }
+
+    pub async fn is_ready(&self) -> Any<()> {
+        let deadline = Instant::now() + TIME_TO_START;
+        while tokio::net::TcpStream::connect(self.listen).await.is_err() {
+            if Instant::now() > deadline {
+                let log = std::fs::read_to_string(self.dir.join("log"))?;
+                return Err(format!("a node did not start:\n{log}").into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    pub fn kill(&self) -> Any<()> {
+        if let Some(mut process) = self.running.lock().map_err(|_| "poisoned")?.take() {
+            process.kill()?;
+            process.wait()?;
+        }
+        Ok(())
+    }
+
+    pub fn id(&self) -> Option<u32> {
+        self.running.lock().ok()?.as_ref().map(Child::id)
+    }
+
+    pub fn signal(&self, signal: &str) -> Any<()> {
+        if let Some(id) = self.id() {
+            Command::new("kill").args([signal, &id.to_string()]).status()?;
+        }
+        Ok(())
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://{}", self.listen)
+    }
+
+    pub fn certificate(&self) -> PathBuf {
+        self.dir.join("development-tls/certificate.pem")
+    }
+
+    pub fn client(&self, identity: Identity) -> Any<Client> {
+        let roots = TrustedRoots::from_pem(&std::fs::read(self.certificate())?)?;
+        Ok(Client::new(&self.url(), &roots, Transport::Http2, identity)?)
+    }
+
+    pub fn person(&self, name: &str, key: &Arc<HybridKeypair>) -> Any<Person> {
+        let client = self.client(Identity::Account {
+            name: name.to_string(),
+            key: Arc::clone(key),
+        })?;
+        Ok(Person {
+            name: name.to_string(),
+            key: Arc::clone(key),
+            client,
+        })
+    }
+
+    pub async fn register(&self, name: &str) -> Any<Person> {
+        let key = Arc::new(HybridKeypair::generate()?);
+        let input = json!({ "account": name, "public_key": key.public_key(), "code": null });
+        self.client(Identity::Nobody)?.ask::<Value>("account.register", input).await?;
+        self.person(name, &key)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        drop(self.kill());
+    }
+}
+
+impl Processes {
+    pub async fn start(binary: &Path, shape: &Shape<'_>) -> Any<Self> {
+        let dir = tempfile::tempdir()?;
+        let (public, meeting) = (free_address()?, free_address()?);
+        let mut nodes: Vec<Process> = Vec::new();
+        for number in 0..shape.nodes {
+            let own = dir.path().join(number.to_string());
+            std::fs::create_dir_all(&own)?;
+            let (listen, inside, join) = match number {
+                0 => (public, meeting, String::new()),
+                _ => (free_address()?, free_address()?, format!("\"{meeting}\"")),
+            };
+            let metrics = free_address()?;
+            let mut settings = format!(
+                "data_dir = \"{}\"\nlisten = [\"{listen}\"]\nmetrics_listen = \"{metrics}\"\n\
+                 public_url = \"https://localhost:{}\"\nopen_sign_up = true\nhttp3 = false\n\
+                 {}\n[tls]\nfrom = \"development\"\n",
+                own.display(),
+                public.port(),
+                shape.settings,
+            );
+            if shape.nodes > 1 {
+                settings.push_str(&format!(
+                    "[cluster]\nlisten = \"{inside}\"\njoin = [{join}]\nshards = {}\n",
+                    shape.shards
+                ));
+            }
+            std::fs::write(own.join("oak.toml"), settings)?;
+            if let Some(first) = nodes.first() {
+                std::fs::copy(first.dir.join("root.key"), own.join("root.key"))?;
+            }
+            let node = Process {
+                dir: own,
+                listen,
+                metrics,
+                binary: binary.to_path_buf(),
+                running: Mutex::new(None),
+            };
+            if number == 0 && shape.nodes > 1 {
+                node.output(&["cluster", "init"])?;
+            }
+            nodes.push(node);
+        }
+        for node in &nodes {
+            node.start()?;
+            node.is_ready().await?;
+        }
+        Ok(Self { nodes, dir })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn everywhere(&self, person: &Person) -> Any<Vec<Person>> {
+        self.nodes.iter().map(|node| node.person(&person.name, &person.key)).collect()
+    }
+}

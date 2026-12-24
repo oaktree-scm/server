@@ -1,0 +1,25 @@
+[package]
+name = "oaktree-testing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true }
+chrono = { workspace = true }
+http = { workspace = true }
+tokio = { workspace = true }
+oaktree-client = { path = "../oaktree-client" }
+oaktree-core = { path = "../oaktree-core" }
+oaktree-crypto = { path = "../oaktree-crypto" }
+oaktree-server = { path = "../oaktree-server" }
+oaktree-storage = { path = "../oaktree-storage" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+smallvec = { workspace = true }
+futures-util = { workspace = true }
+tempfile = { workspace = true }
