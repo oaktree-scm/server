@@ -6,7 +6,7 @@ use crate::streams::{Flow, flow};
 use crate::health::{METRICS_TYPE, certificate_measure, free_measure, live};
 use crate::metrics::{Metrics, count, counter, gauge};
 use crate::tls::{CertificateFiles, Certificates};
-use crate::ServerError;
+use crate::{ServerError, first_trouble};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Path as At, Request, State};
 use axum::middleware::{Next, from_fn_with_state};
@@ -118,6 +118,7 @@ struct Cache {
 pub struct CacheNode {
     pub addresses: Vec<SocketAddr>,
     pub metrics_address: Option<SocketAddr>,
+    cache: Arc<Cache>,
     stop: watch::Sender<bool>,
     fronts: JoinSet<()>,
     background: JoinSet<()>,
@@ -537,6 +538,7 @@ impl CacheNode {
         let mut own = Self {
             addresses: Vec::new(),
             metrics_address: None,
+            cache: Arc::clone(&cache),
             stop,
             fronts: JoinSet::new(),
             background: JoinSet::new(),
@@ -571,6 +573,14 @@ impl CacheNode {
             own.fronts.spawn(listen::serve(open_socket(path)?, None, router, doors));
         }
         Ok(own)
+    }
+
+    pub async fn disk_trouble(&self) -> String {
+        first_trouble(|| {
+            let (new, old) = self.cache.shelves.both();
+            new.trouble().or_else(|| old?.trouble())
+        })
+        .await
     }
 
     pub async fn stop(mut self) {

@@ -1,5 +1,5 @@
 use crate::PlatformError;
-use crate::directory::validate_slug;
+use crate::directory::{check_shown_name, validate_slug};
 use oaktree_auth::Ttl;
 use oaktree_core::RepoPath;
 use oaktree_crypto::ObjectId;
@@ -209,6 +209,7 @@ impl HostRule {
 
 pub fn check_patterns(patterns: &[String]) -> Result<(), PlatformError> {
     for pattern in patterns {
+        check_shown_name(pattern)?;
         globset::Glob::new(pattern).map_err(|e| {
             PlatformError::Validation(format!("'{pattern}' is not a branch pattern: {e}"))
         })?;

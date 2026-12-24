@@ -261,3 +261,22 @@ fn organizations_are_renamed_hand_over_repositories_and_come_back() -> TestResul
     assert_eq!(world.call(&ana, "org.get", json!({ "org": "apex" }))?["id"], made["id"]);
     Ok(())
 }
+
+#[test]
+fn every_operation_is_used_by_a_test_of_what_it_does() -> TestResult {
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut text = String::new();
+    for folder in [tests.clone(), tests.join("support")] {
+        for file in std::fs::read_dir(folder)? {
+            let path = file?.path();
+            if path.extension().is_some_and(|kind| kind == "rs") && !path.ends_with("authorization.rs") {
+                text.push_str(&std::fs::read_to_string(path)?);
+            }
+        }
+    }
+    let entries = oaktree_platform::registry::entries().iter();
+    let unused: Vec<&str> =
+        entries.map(|entry| entry.spec.name).filter(|name| !text.contains(&format!("\"{name}\""))).collect();
+    assert!(unused.is_empty(), "nothing shows what these do: {unused:#?}");
+    Ok(())
+}

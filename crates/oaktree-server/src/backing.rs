@@ -7,7 +7,7 @@ use oaktree_crypto::{LinkKey, RootKey, TrustedRoots};
 use oaktree_derive::DerivationEngine;
 use oaktree_platform::PlatformService;
 use oaktree_storage::{
-    Copies, MvccCatalog, RedbStore, SegmentCas, SegmentCasConfig, sync_dir, write_private_file,
+    Copies, MvccCatalog, RedbStore, SegmentCas, SegmentCasConfig, make_dir, sync_dir, write_private_file,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ const CONTENTS: &str = "contents";
 const ON_DISK: &str = "disk";
 const SENT_AT_ONCE: usize = 256;
 const ROOM_FOR_OBJECTS: u64 = 8 << 20;
+const KEPT_FOR_RECORDS: u64 = 512 << 20;
 
 pub struct Backing {
     pub service: Arc<PlatformService>,
@@ -66,7 +67,7 @@ pub fn root_key(config: &Config, is_new: bool) -> Result<RootKey, ServerError> {
         None if is_new => {
             let key = RootKey::generate()?;
             if let Some(dir) = path.parent() {
-                file(dir, fs::create_dir_all(dir))?;
+                file(dir, make_dir(dir))?;
             }
             write_private_file(&path, key.to_hex().as_bytes())?;
             Ok(key)
@@ -80,9 +81,10 @@ pub fn root_key(config: &Config, is_new: bool) -> Result<RootKey, ServerError> {
 }
 
 pub fn open_objects(config: &Config) -> Result<SegmentCas, ServerError> {
-    file(&config.data_dir, fs::create_dir_all(&config.data_dir))?;
+    file(&config.data_dir, make_dir(&config.data_dir))?;
     let sizes = SegmentCasConfig {
         room_bytes: ROOM_FOR_OBJECTS,
+        min_free_bytes: KEPT_FOR_RECORDS,
         ..SegmentCasConfig::default()
     };
     Ok(SegmentCas::open(config.data_dir.join("objects"), sizes)?)
@@ -210,7 +212,7 @@ pub async fn found_cluster(config: &Config) -> Result<usize, ServerError> {
     if Cluster::is_founded(&dir) {
         return Err(told("this server already belongs to a cluster"));
     }
-    file(&config.data_dir, fs::create_dir_all(&config.data_dir))?;
+    file(&config.data_dir, make_dir(&config.data_dir))?;
     if unfinished.exists() {
         file(&unfinished, fs::remove_dir_all(&unfinished))?;
     }

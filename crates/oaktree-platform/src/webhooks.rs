@@ -1,7 +1,7 @@
 use crate::egress::Outbound;
 use crate::fair_queue::Queue;
 use crate::issues::next_number;
-use crate::operation::{Cx, Page, Run, emit_as, list_page};
+use crate::operation::{Cx, EVENTS, Page, Run, emit_as, list_page};
 use crate::pipeline_spec::check_patterns;
 use crate::{PlatformError, PlatformService, operation, public_operation};
 use base64::Engine;
@@ -126,8 +126,8 @@ pub fn announce(tx: &mut Transaction, owner: &str) -> Result<(), PlatformError> 
     Ok(())
 }
 
-fn wants(hook: &Webhook, kind: &str) -> bool {
-    hook.events.iter().any(|pattern| {
+fn wants(events: &[String], kind: &str) -> bool {
+    events.iter().any(|pattern| {
         globset::Glob::new(pattern).is_ok_and(|glob| glob.compile_matcher().is_match(kind))
     })
 }
@@ -289,7 +289,7 @@ impl PlatformService {
             for (seq, raw) in &news {
                 hook.seen = *seq;
                 let event: oaktree_storage::NewEvent = serde_json::from_slice(raw)?;
-                if !wants(&hook, &event.kind) {
+                if !wants(&hook.events, &event.kind) {
                     continue;
                 }
                 let due = Due {
@@ -503,6 +503,15 @@ fn set_hook(
         return Err(PlatformError::Validation(
             "name the events to send, or '*' for all of them".to_string(),
         ));
+    }
+    for pattern in new.events {
+        let one = std::slice::from_ref(pattern);
+        if !EVENTS.iter().any(|kind| wants(one, kind)) {
+            return Err(PlatformError::Validation(format!(
+                "no event is called '{pattern}'; there are {}",
+                EVENTS.join(", ")
+            )));
+        }
     }
     let mut hook = match new.id {
         Some(id) => load_hook(tx, new.owner, id)?,

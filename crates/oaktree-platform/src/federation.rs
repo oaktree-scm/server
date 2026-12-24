@@ -1,4 +1,4 @@
-use crate::directory::repo_id_by_name;
+use crate::directory::{check_note, repo_id_by_name};
 use crate::egress::{Inbound, Outbound};
 use crate::operation::{Cx, Run};
 use crate::{PlatformError, PlatformService, operation, public_operation};
@@ -164,6 +164,9 @@ impl Run for SetFederation {
             return Err(PlatformError::Validation(
                 "say who is trusted and for which audience; '*' alone trusts anyone".to_string(),
             ));
+        }
+        for text in [&self.subject, &self.audience] {
+            check_note(text)?;
         }
         let id = match &self.id {
             Some(id) if load_policy(cx.tx, id)?.org_id == org_id => id.clone(),

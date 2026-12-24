@@ -1,6 +1,6 @@
 # Running out of space
 
-A server refuses new contents before its disk is full, so nothing breaks, but nobody can land.
+A server refuses new contents when less than 512 MB are free, so nothing breaks, but nobody can land. The rest is for its own records. If something else fills even that, the server stops and names the file it could not write. Nothing that was confirmed is lost. It works again once there is space and it is started again.
 
 1. Look at `oak_object_bytes`. Contents nobody can reach are removed after a day, four times a day.
 2. A deleted repository keeps its contents for 30 days.

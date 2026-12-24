@@ -1,0 +1,295 @@
+use oaktree_core::RepoPath;
+use oaktree_testing::Any;
+use oaktree_testing::disk::{Dice, Disk, seed};
+use oaktree_workspace::{Act, CommitOptions, Workspace, WorkspaceError};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const ROUNDS: usize = 60;
+const TWO_MONTHS_NS: i64 = 60 * 24 * 3600 * 1_000_000_000;
+
+type Files = BTreeMap<String, Vec<u8>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept {
+    refs: Vec<(String, String)>,
+    state: String,
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Commit,
+    Branch(String),
+    Switch(String),
+    Merge(String),
+    Rebase(String),
+    Stash,
+    Unstash,
+    Undo,
+    Redo,
+    Restore,
+    Delete(String),
+    Abort,
+    Tidy,
+}
+
+fn files_below(root: &Path, dir: &Path, into: &mut Files) -> Any<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path == root.join(".oak") {
+            continue;
+        }
+        if path.is_dir() {
+            files_below(root, &path, into)?;
+        } else {
+            into.insert(path.strip_prefix(root)?.display().to_string(), fs::read(&path)?);
+        }
+    }
+    Ok(())
+}
+
+fn files_in(root: &Path) -> Any<Files> {
+    let mut all = Files::new();
+    files_below(root, root, &mut all)?;
+    Ok(all)
+}
+
+fn copy_all(from: &Path, to: &Path) -> Any<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            copy_all(&entry.path(), &to.join(entry.file_name()))?;
+        } else {
+            fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_all(root: &Path, edits: &Files) -> Any<()> {
+    for (path, bytes) in edits {
+        let full = root.join(path);
+        fs::create_dir_all(full.parent().ok_or("no folder")?)?;
+        fs::write(full, bytes)?;
+    }
+    Ok(())
+}
+
+fn kept(workspace: &Workspace) -> Any<Kept> {
+    let refs = workspace.list_refs("")?;
+    Ok(Kept {
+        refs: refs.into_iter().map(|(name, id)| (name, id.to_hex())).collect(),
+        state: serde_json::to_string(workspace.state())?,
+    })
+}
+
+fn branches(kept: &Kept) -> Vec<String> {
+    kept.refs.iter().filter_map(|(name, _)| name.strip_prefix("heads/")).map(str::to_string).collect()
+}
+
+fn some_edits(files: &Files, round: usize, dice: &mut Dice) -> Files {
+    let known: Vec<&String> = files.keys().collect();
+    (0..1 + dice.below(5))
+        .map(|number| {
+            let path = match dice.below(3) {
+                0 => known.get(dice.below(known.len())).map(|path| (*path).clone()),
+                _ => None,
+            };
+            let new = format!("d{}/e{}/f{}.txt", dice.below(3), dice.below(40), dice.below(3));
+            let size = [40, 900, 30_000][dice.below(3)];
+            let mut text = format!("round {round}, file {number}\n");
+            while text.len() < size {
+                text.push_str(&format!("line {}\n", dice.below(1000)));
+            }
+            (path.unwrap_or(new), text.into_bytes())
+        })
+        .collect()
+}
+
+fn choose(kept: &Kept, is_pending: bool, round: usize, dice: &mut Dice) -> Step {
+    if is_pending {
+        return Step::Abort;
+    }
+    let all = branches(kept);
+    let any = |dice: &mut Dice| all.get(dice.below(all.len())).cloned().unwrap_or_default();
+    match dice.below(24) {
+        0..=8 => Step::Commit,
+        9 | 10 => Step::Branch(format!("b{round}")),
+        11..=13 => Step::Switch(any(dice)),
+        14 => Step::Merge(any(dice)),
+        15 => Step::Rebase(any(dice)),
+        16 | 17 => Step::Stash,
+        18 => Step::Unstash,
+        19 => Step::Undo,
+        20 => Step::Redo,
+        21 => Step::Restore,
+        22 => Step::Delete(any(dice)),
+        _ => Step::Tidy,
+    }
+}
+
+fn take(root: &Path, step: &Step, edits: &Files, round: usize) -> Result<Workspace, WorkspaceError> {
+    let now = round as i64 + 1;
+    let act = Act {
+        signer: None,
+        timestamp_ns: now,
+        dry_run: false,
+    };
+    let mut ws = Workspace::open(root)?;
+    match step {
+        Step::Commit => ws.commit(CommitOptions::new(&format!("round {round}"), now)).map(drop),
+        Step::Branch(name) => ws.switch(name, true, now, false).map(drop),
+        Step::Switch(name) => ws.switch(name, false, now, false).map(drop),
+        Step::Merge(name) => ws.merge(name, None, act).map(drop),
+        Step::Rebase(name) => ws.rebase(name, act).map(drop),
+        Step::Stash => ws.stash("later", now, false).map(drop),
+        Step::Unstash => ws.unstash(None, act).map(drop),
+        Step::Undo => ws.undo(now).map(drop),
+        Step::Redo => ws.redo(now).map(drop),
+        Step::Restore => {
+            let paths = edits.keys().map(RepoPath::new).collect::<Result<Vec<_>, _>>()?;
+            ws.restore(&paths, None, now, false).map(drop)
+        }
+        Step::Delete(name) => ws.delete_branch(name, true, now, false).map(drop),
+        Step::Abort => ws.abort_operation(now, false).map(drop),
+        Step::Tidy => ws.tidy(now - TWO_MONTHS_NS).map(drop),
+    }?;
+    Ok(ws)
+}
+
+fn check_contents(ws: &Workspace, seen: &Files) -> Any<()> {
+    for (name, id) in ws.list_refs("")? {
+        let tree = ws.tree_of(Some(id))?;
+        for (path, entry) in ws.visible_entries(ws.state(), tree)? {
+            ws.cas().get_blob_bytes(&entry.blob_id).map_err(|e| format!("{name}: {path}: {e}"))?;
+        }
+    }
+    let head = ws.visible_entries(ws.state(), ws.tree_of(ws.current_head()?)?)?;
+    let changed: BTreeSet<String> =
+        ws.status()?.changed_paths().iter().map(ToString::to_string).collect();
+    for (path, entry) in head {
+        let is_same = seen.get(path.as_str()) == Some(&ws.cas().get_blob_bytes(&entry.blob_id)?);
+        if is_same == changed.contains(path.as_str()) {
+            return Err(format!("status is wrong about {path}: changed: {}", !is_same).into());
+        }
+    }
+    Ok(())
+}
+
+fn differing<'a>(want: &'a Files, seen: &'a Files, loose: impl Fn(&str) -> bool) -> Vec<&'a String> {
+    let all: BTreeSet<&String> = want.keys().chain(seen.keys()).collect();
+    all.into_iter().filter(|path| want.get(*path) != seen.get(*path) && !loose(path)).collect()
+}
+
+fn survive(seed: u64) -> Any<()> {
+    let (disk, mut dice) = (Disk::new()?, Dice::new(seed));
+    let root = disk.path().join("work");
+    drop(Workspace::init(&root, "ana", "main", false)?);
+    let first = some_edits(&Files::new(), 0, &mut dice);
+    write_all(&root, &first)?;
+    drop(take(&root, &Step::Commit, &Files::new(), 0)?);
+    let mut typical = Duration::from_millis(40);
+    let mut loose: BTreeSet<String> = first.into_keys().collect();
+    let (mut done, mut cut_short, mut taken) = (0, 0, 0);
+    for round in 1..=ROUNDS {
+        let twin = tempfile::tempdir()?;
+        let own = twin.path().join("work");
+        copy_all(&root, &own)?;
+        let (before, is_pending) = {
+            let ws = Workspace::open(&own)?;
+            (kept(&ws)?, ws.state().pending.is_some())
+        };
+        let step = choose(&before, is_pending, round, &mut dice);
+        let edits = match step {
+            Step::Commit | Step::Stash | Step::Restore => some_edits(&files_in(&own)?, round, &mut dice),
+            _ => Files::new(),
+        };
+        write_all(&own, &edits)?;
+        let files_before = files_in(&own)?;
+        let expected = match take(&own, &step, &edits, round) {
+            Ok(ws) => Ok(kept(&ws)?),
+            Err(refused) => Err(refused.to_string()),
+        };
+        let files_after = files_in(&own)?;
+        write_all(&root, &edits)?;
+        loose.extend(edits.keys().cloned());
+        let end = dice.below(5);
+        let wait = typical.mul_f64(dice.below(1000) as f64 / 900.0);
+        let is_over = AtomicBool::new(false);
+        let outcome = std::thread::scope(|scope| {
+            if end < 3 {
+                scope.spawn(|| {
+                    let start = Instant::now();
+                    while start.elapsed() < wait && !is_over.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    disk.cut_power();
+                });
+            }
+            let started = Instant::now();
+            let outcome = take(&root, &step, &edits, round).map(drop);
+            typical = (typical * 3 + started.elapsed()) / 4;
+            is_over.store(true, Ordering::Relaxed);
+            outcome
+        });
+        let (has_crashed, mut is_settled) = (end < 4, false);
+        if end == 3 {
+            disk.cut_power();
+        }
+        let told = format!("seed {seed}, round {round}, {step:?}, end {end}, {outcome:?}");
+        if has_crashed {
+            if dice.below(4) == 0 {
+                disk.go_on_without_loss();
+            } else {
+                disk.power_on(&mut dice);
+                is_settled = true;
+            }
+        }
+        let ws = Workspace::open(&root).map_err(|e| format!("{told}: it does not open: {e}"))?;
+        let (now, seen) = (kept(&ws)?, files_in(&root)?);
+        let is_after = expected.as_ref() == Ok(&now);
+        match (&outcome, &expected) {
+            (Ok(()), Err(refused)) => return Err(format!("{told}: expected {refused}").into()),
+            (Ok(()), Ok(_)) if !is_after => {
+                return Err(format!("{told}: lost\nwanted {expected:?}\nfound {now:?}").into());
+            }
+            (Err(_), _) if !is_after && now != before => {
+                return Err(format!("{told}: neither\nbefore {before:?}\nafter {expected:?}\nfound {now:?}").into());
+            }
+            _ => {}
+        }
+        let is_edit = |path: &str| {
+            let is_rewritten = files_before.get(path) != files_after.get(path);
+            has_crashed && loose.contains(path) && !(outcome.is_ok() && is_rewritten)
+        };
+        let whole = match outcome.is_ok() || (is_after && Ok(&before) != expected.as_ref()) {
+            true => &files_after,
+            false => &files_before,
+        };
+        let is_unsettled = outcome.is_err() && Ok(&before) == expected.as_ref();
+        let wrong = differing(whole, &seen, |path| {
+            is_edit(path) || (is_unsettled && files_after.get(path) == seen.get(path))
+        });
+        if !wrong.is_empty() {
+            return Err(format!("{told}: wrong files: {wrong:?}").into());
+        }
+        check_contents(&ws, &seen).map_err(|e| format!("{told}: {e}"))?;
+        if is_settled {
+            loose.clear();
+        }
+        done += usize::from(outcome.is_ok());
+        cut_short += usize::from(outcome.is_err() && expected.is_ok());
+        taken += usize::from(outcome.is_err() && expected.is_ok() && is_after);
+    }
+    println!("{done} finished, {cut_short} cut short, {taken} of them finished later");
+    Ok(())
+}
+
+#[test]
+fn a_workspace_survives_kills_and_power_cuts_during_any_command() -> Any<()> {
+    survive(seed())
+}

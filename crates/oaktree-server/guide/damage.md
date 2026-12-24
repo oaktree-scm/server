@@ -11,11 +11,17 @@ Every server reads a part of its objects again each minute and compares them wit
 3. Anyone who still has the object in a workspace repairs it by landing or sharing the change again.
 4. Otherwise restore a backup into an empty directory and see whether the object is there.
 
+`damaged range` right after a power cut or a failed disk is a write that was cut short. It was never confirmed. At any other time the disk returned wrong data.
+
 With the server stopped, this reads everything at once:
 
 ```sh
 oak-server check --config /etc/oak/server.toml
 ```
+
+## The server stopped with `the disk failed`
+
+The disk refused to read, write or sync a file, and the log names it. After that, nobody can know what the disk kept, so the server stops at once instead of guessing. The next start reads what is really stored and goes on. In a cluster the others take over meanwhile. If it happens again, replace the disk.
 
 ## The log of a server is damaged
 

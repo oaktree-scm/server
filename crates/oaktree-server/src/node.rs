@@ -9,7 +9,7 @@ use crate::routes::{private_router, router};
 use crate::seats::Seats;
 use crate::traces::Traces;
 use crate::tls::{CertificateFiles, Certificates};
-use crate::{ServerError, http3, now_ns};
+use crate::{ServerError, first_trouble, http3, now_ns};
 use axum::Router;
 use http::HeaderValue;
 use oaktree_crypto::{RootKey, quic_server_config, server_config};
@@ -304,6 +304,11 @@ impl Node {
             own.background.spawn(tidy_bucket(Arc::clone(&app), bucket));
         }
         Ok(own)
+    }
+
+    pub async fn disk_trouble(&self) -> String {
+        let service = &self.app.service;
+        first_trouble(|| service.catalog().trouble().or_else(|| service.cas().trouble())).await
     }
 
     pub async fn stop(mut self) {

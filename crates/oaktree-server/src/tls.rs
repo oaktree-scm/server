@@ -47,7 +47,7 @@ fn development_files(data_dir: &Path, name: &str) -> Result<(PathBuf, PathBuf), 
     let dir = data_dir.join("development-tls");
     let (certificate, key) = (dir.join("certificate.pem"), dir.join("key.pem"));
     if !key.exists() {
-        fs::create_dir_all(&dir).map_err(|e| ServerError::File(dir.clone(), e))?;
+        oaktree_storage::make_dir(&dir).map_err(|e| ServerError::File(dir.clone(), e))?;
         let mut names = vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
         if !names.iter().any(|held| held == name) {
             names.push(name.to_string());

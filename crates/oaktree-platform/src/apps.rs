@@ -1,4 +1,4 @@
-use crate::directory::{repo_ids_by_name, validate_slug};
+use crate::directory::{check_shown_name, repo_ids_by_name, validate_slug};
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::orgs::require_org;
 use crate::{PlatformError, operation, public_operation};
@@ -7,13 +7,12 @@ use oaktree_auth::{
     delete_installation, list_installations, load_app, load_installation, random_id, save_app,
     save_installation,
 };
-use oaktree_core::{RepoPath, validate_clean_text};
+use oaktree_core::RepoPath;
 use oaktree_crypto::HybridPublicKey;
 use oaktree_storage::Transaction;
 use serde_json::json;
 use std::collections::BTreeSet;
 
-const LONGEST_NAME: usize = 200;
 const MOST_KEYS: usize = 10;
 
 fn forbidden_to_apps() -> Permissions {
@@ -64,7 +63,7 @@ operation! {
 
 impl Run for SetApp {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<App, PlatformError> {
-        validate_clean_text(&self.display_name, LONGEST_NAME)?;
+        check_shown_name(&self.display_name)?;
         if self.public_keys.is_empty() || self.public_keys.len() > MOST_KEYS {
             return Err(PlatformError::Validation(format!("an app has 1 to {MOST_KEYS} keys")));
         }

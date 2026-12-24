@@ -18,9 +18,14 @@ oaktree-core = { path = "../oaktree-core" }
 oaktree-crypto = { path = "../oaktree-crypto" }
 oaktree-server = { path = "../oaktree-server" }
 oaktree-storage = { path = "../oaktree-storage" }
+fuser = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 smallvec = { workspace = true }
 futures-util = { workspace = true }
 rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }
+
+[dev-dependencies]
+oaktree-cluster = { path = "../oaktree-cluster" }
+oaktree-workspace = { path = "../oaktree-workspace" }

@@ -140,6 +140,11 @@ fn administrators_can_audit_rotate_and_recover() -> TestResult {
     assert!(log.to_string().contains("repo.create"), "{log}");
     let checked = world.call(&ana, "audit.verify_org", json!({ "org": "acme" }))?;
     assert_eq!(checked["unsealed_entries"], 0);
+    let checked = world.call(&ana, "audit.verify_repo", at(json!({})))?;
+    assert_eq!(checked["unsealed_entries"], 0);
+    let checked = world.call(&root, "audit.verify_platform", json!({}))?;
+    assert_eq!(checked["unsealed_entries"], 0);
+    assert!(world.call(&ana, "audit.verify_platform", json!({})).is_err());
     assert!(world.call(&bo, "audit.org", json!({ "org": "acme" })).is_err());
     assert!(world.call(&ana, "audit.platform", json!({})).is_err());
 

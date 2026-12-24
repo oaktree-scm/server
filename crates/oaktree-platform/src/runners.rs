@@ -1,5 +1,5 @@
 use crate::checks::CheckState;
-use crate::directory::validate_slug;
+use crate::directory::{check_shown_name, validate_slug};
 use crate::fair_queue::Queue;
 use crate::job_cache::{MOST_OBSERVED, Observed};
 use crate::objects::in_pool;
@@ -175,6 +175,9 @@ fn set_runner(
     new: NewRunner<'_>,
 ) -> Result<Runner, PlatformError> {
     validate_slug(new.name)?;
+    for label in new.labels {
+        check_shown_name(label)?;
+    }
     let place = format!("{}/{}", pool_of(new.org_id), new.name);
     let held: Option<String> = tx.get(POOLS, &place)?;
     let earlier = match &held {

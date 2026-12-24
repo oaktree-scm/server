@@ -1,4 +1,4 @@
-use crate::directory::{find_org, validate_slug};
+use crate::directory::{check_shown_name, find_org, validate_slug};
 use crate::operation::{Cx, Run};
 use crate::orgs::{Member, Org, Role, enroll_member, load_member, require_org};
 use crate::secrets::{open_own_secret, store_own_secret};
@@ -369,8 +369,8 @@ fn account_for(
     }
     validate_slug(&id)?;
     let display_name = match text("name") {
-        "" => id.clone(),
-        name => name.chars().filter(|c| !c.is_control()).take(200).collect(),
+        name if check_shown_name(name).is_ok() => name.to_string(),
+        _ => id.clone(),
     };
     let account = Account {
         id: id.clone(),

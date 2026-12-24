@@ -399,3 +399,46 @@ fn one_slow_receiver_does_not_hold_up_the_others() -> TestResult {
     assert_eq!(egress.slow.load(Ordering::SeqCst), 30, "some were sent twice or never");
     Ok(())
 }
+
+#[test]
+fn an_organizations_webhook_hears_what_happens_to_the_organization() -> TestResult {
+    let shop = shop()?;
+    let Shop { world, ana, ben, .. } = &shop;
+    let hook = json!({ "org": "acme", "url": "https://hooks.example.com/org", "events": ["team.*"] });
+    let id = world.call(ana, "org_webhook.set", hook)?["id"].clone();
+    let own = at(json!({ "url": "https://hooks.example.com/app", "events": ["issue.*"] }));
+    let own = world.call(ana, "webhook.set", own)?["id"].clone();
+    let teams = |slug: &str| json!({ "org": "acme", "slug": slug, "members": ["ben"] });
+    world.call(ana, "team.set", teams("one"))?;
+    world.call(ana, "issue.create", at(json!({ "title": "Slow start" })))?;
+    assert_eq!(shop.deliver()?, 2);
+    let mut heard: Vec<String> = Vec::new();
+    for sent in shop.inbox.got.lock().map_err(|e| e.to_string())?.iter() {
+        let kind = sent.headers.iter().find(|(name, _)| name == "oak-event");
+        heard.push(format!("{} {}", sent.url, kind.map_or("?", |(_, kind)| kind)));
+    }
+    heard.sort();
+    assert_eq!(heard, [
+        "https://hooks.example.com/app issue.opened",
+        "https://hooks.example.com/org team.changed",
+    ]);
+    let place = json!({ "org": "acme", "id": id });
+    let log = world.call(ana, "org_webhook.deliveries", place.clone())?;
+    let again = json!({ "org": "acme", "id": id, "event": log["items"][0]["event"] });
+    world.call(ana, "org_webhook.replay", again)?;
+    assert_eq!(shop.deliver()?, 1);
+    let listed = world.call(ana, "org_webhook.list", json!({ "org": "acme" }))?;
+    assert_eq!(listed["items"].as_array().map(Vec::len), Some(1));
+    let eve = world.person("eve")?;
+    assert!(world.call(&eve, "org_webhook.list", json!({ "org": "acme" })).is_err());
+
+    world.call(ana, "org_webhook.remove", place.clone())?;
+    world.call(ana, "webhook.remove", at(json!({ "id": own })))?;
+    let before = shop.inbox_size();
+    world.call(ana, "team.set", teams("two"))?;
+    world.call(ben, "issue.create", at(json!({ "title": "Slower start" })))?;
+    assert_eq!((shop.deliver()?, shop.inbox_size()), (0, before), "a removed webhook still sends");
+    let gone = world.call(ana, "org_webhook.remove", place);
+    assert_eq!(kind_of(gone), Some(ErrorKind::NotFound));
+    Ok(())
+}

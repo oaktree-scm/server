@@ -47,6 +47,17 @@ pub enum ServerError {
     Storage(#[from] oaktree_storage::StorageError),
 }
 
+const TROUBLE_CHECK: std::time::Duration = std::time::Duration::from_millis(200);
+
+pub(crate) async fn first_trouble(look: impl Fn() -> Option<String>) -> String {
+    loop {
+        if let Some(reason) = look() {
+            return reason;
+        }
+        tokio::time::sleep(TROUBLE_CHECK).await;
+    }
+}
+
 pub fn now_ns() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

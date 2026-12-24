@@ -8,7 +8,6 @@ use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 
 const BLOBS: &str = "repo.image_blobs";
 const MANIFESTS: &str = "repo.image_manifests";
@@ -529,21 +528,28 @@ operation! {
         #[serde(default)]
         limit: Option<u32>,
     }
-    repo ReadArtifacts => BTreeMap<String, Vec<ImageTag>>
+    repo ReadArtifacts => Page<TaggedImage>
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TaggedImage {
+    pub image: String,
+    #[serde(flatten)]
+    pub tag: ImageTag,
 }
 
 impl Run for ListImages {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<BTreeMap<String, Vec<ImageTag>>, PlatformError> {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<TaggedImage>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         let after = self.after.as_ref().map(|key| format!("{prefix}{key}"));
-        let size = Page::<ImageTag>::size(self.limit);
-        let page: Vec<(String, ImageTag)> = cx.tx.list(TAGS, &prefix, after.as_deref(), size)?;
-        let mut images: BTreeMap<String, Vec<ImageTag>> = BTreeMap::new();
-        for (key, tag) in page {
-            let image = key[prefix.len()..].split('/').next().unwrap_or_default();
-            images.entry(image.replace(':', "/")).or_default().push(tag);
-        }
-        Ok(images)
+        let size = Page::<TaggedImage>::size(self.limit);
+        let found: Vec<(String, ImageTag)> = cx.tx.list(TAGS, &prefix, after.as_deref(), size + 1)?;
+        let found = found.into_iter().map(|(key, tag)| {
+            let place = key[prefix.len()..].to_string();
+            let image = place.split('/').next().unwrap_or_default().replace(':', "/");
+            (place, TaggedImage { image, tag })
+        });
+        Ok(Page::from_keyed(found.collect(), size))
     }
 }
 

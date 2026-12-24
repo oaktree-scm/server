@@ -1,6 +1,7 @@
 use crate::{Any, Person, free_address};
 use oaktree_client::{Client, Identity, Transport};
 use oaktree_crypto::{HybridKeypair, TrustedRoots};
+use oaktree_storage::write_file_atomic;
 pub use rustix::process::Signal;
 use rustix::process::{Pid, kill_process};
 use serde_json::{Value, json};
@@ -18,6 +19,7 @@ pub struct Process {
     pub dir: PathBuf,
     pub listen: SocketAddr,
     pub metrics: SocketAddr,
+    log: PathBuf,
     start_with: Vec<String>,
     running: Mutex<Option<Child>>,
 }
@@ -34,6 +36,7 @@ pub struct Shape<'a> {
     pub settings: &'a str,
     pub percent_of_a_core: Option<u32>,
     pub own_addresses: bool,
+    pub places: &'a [&'a Path],
 }
 
 fn settings_for(dir: &Path, listen: SocketAddr, metrics: SocketAddr, public_port: u16, more: &str) -> String {
@@ -62,12 +65,13 @@ impl Process {
         let settings = dir.join("oak.toml");
         if !settings.exists() {
             let text = settings_for(dir, listen, metrics, listen.port(), "");
-            oaktree_storage::write_file_atomic(&settings, text.as_bytes())?;
+            write_file_atomic(&settings, text.as_bytes())?;
         }
         Ok(Self {
             dir: dir.to_path_buf(),
             listen,
             metrics,
+            log: dir.join("log"),
             start_with: vec![binary.display().to_string()],
             running: Mutex::new(None),
         })
@@ -76,13 +80,14 @@ impl Process {
     pub fn output(&self, words: &[&str]) -> Any<Output> {
         let output = self.command(words).output()?;
         if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+            let said = [output.stdout, output.stderr].concat();
+            return Err(String::from_utf8_lossy(&said).into_owned().into());
         }
         Ok(output)
     }
 
     pub fn start(&self) -> Any<()> {
-        let log = std::fs::File::options().create(true).append(true).open(self.dir.join("log"))?;
+        let log = std::fs::File::options().create(true).append(true).open(&self.log)?;
         let process = self.command(&["run"]).stdout(Stdio::null()).stderr(log).spawn()?;
         *self.running.lock().map_err(|_| "poisoned")? = Some(process);
         Ok(())
@@ -92,12 +97,15 @@ impl Process {
         let deadline = Instant::now() + TIME_TO_START;
         while tokio::net::TcpStream::connect(self.listen).await.is_err() {
             if Instant::now() > deadline {
-                let log = std::fs::read_to_string(self.dir.join("log"))?;
-                return Err(format!("a node did not start:\n{log}").into());
+                return Err(format!("a node did not start:\n{}", self.said()?).into());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok(())
+    }
+
+    pub fn said(&self) -> Any<String> {
+        Ok(std::fs::read_to_string(&self.log)?)
     }
 
     pub fn kill(&self) -> Any<()> {
@@ -106,6 +114,14 @@ impl Process {
             process.wait()?;
         }
         Ok(())
+    }
+
+    pub fn has_stopped(&self) -> Any<bool> {
+        let mut running = self.running.lock().map_err(|_| "poisoned")?;
+        match running.as_mut() {
+            Some(process) => Ok(process.try_wait()?.is_some()),
+            None => Ok(true),
+        }
     }
 
     pub fn finish(&self, patience: Duration) -> Any<()> {
@@ -193,7 +209,10 @@ impl Processes {
         start_with.push(binary.display().to_string());
         let mut nodes: Vec<Process> = Vec::new();
         for number in 0..shape.nodes {
-            let own = dir.path().join(number.to_string());
+            let own = match shape.places.get(number) {
+                Some(place) => place.join("data"),
+                None => dir.path().join(number.to_string()),
+            };
             std::fs::create_dir_all(&own)?;
             let (listen, mut inside, join) = match number {
                 0 => (public, meeting, String::new()),
@@ -210,14 +229,16 @@ impl Processes {
                     shape.shards
                 ));
             }
-            std::fs::write(own.join("oak.toml"), settings)?;
+            write_file_atomic(&own.join("oak.toml"), settings.as_bytes())?;
             if let Some(first) = nodes.first() {
-                std::fs::copy(first.dir.join("root.key"), own.join("root.key"))?;
+                let key = std::fs::read(first.dir.join("root.key"))?;
+                write_file_atomic(&own.join("root.key"), &key)?;
             }
             let node = Process {
                 dir: own,
                 listen,
                 metrics,
+                log: dir.path().join(format!("log{number}")),
                 start_with: start_with.clone(),
                 running: Mutex::new(None),
             };

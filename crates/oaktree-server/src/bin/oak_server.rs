@@ -175,6 +175,18 @@ async fn asked_to_stop() -> std::io::Result<()> {
     }
 }
 
+async fn until_the_end(disk_trouble: impl Future<Output = String>) {
+    tokio::select! {
+        asked = asked_to_stop() => if let Err(error) = asked {
+            tracing::error!(%error, "can't wait for signals; stopping");
+        },
+        reason = disk_trouble => {
+            tracing::error!(reason, "the disk failed; stopping at once, the next start recovers");
+            std::process::exit(1);
+        }
+    }
+}
+
 async fn run(overrides: Overrides) -> Result<(), ServerError> {
     start_logs(overrides.json_logs);
     let config = overrides.resolve()?;
@@ -190,9 +202,7 @@ async fn run(overrides: Overrides) -> Result<(), ServerError> {
         let path = path.display();
         tracing::info!(%path, "nobody runs this server yet; use this code with 'oak register'");
     }
-    if let Err(error) = asked_to_stop().await {
-        tracing::error!(%error, "can't wait for signals; stopping");
-    }
+    until_the_end(node.disk_trouble()).await;
     tracing::info!("stopping");
     node.stop().await;
     Ok(())
@@ -209,9 +219,7 @@ async fn cache(options: CacheOptions) -> Result<(), ServerError> {
         let socket = socket.display();
         tracing::info!(%socket, upstream = config.upstream, "caching");
     }
-    if let Err(error) = asked_to_stop().await {
-        tracing::error!(%error, "can't wait for signals; stopping");
-    }
+    until_the_end(node.disk_trouble()).await;
     node.stop().await;
     Ok(())
 }

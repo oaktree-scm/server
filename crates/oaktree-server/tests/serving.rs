@@ -208,3 +208,38 @@ async fn a_repository_moves_between_servers_that_trust_each_other() -> Any<()> {
     tokio::join!(old.node.stop(), new.node.stop());
     Ok(())
 }
+
+#[tokio::test]
+async fn every_operation_answers_at_its_address() -> Any<()> {
+    let own = "127.0.0.1".parse()?;
+    let server = Server::start_with(|config| config.trusted_proxies = vec![own]).await?;
+    let guest = server.visitor(Transport::Http2)?;
+    let mut wrong = Vec::new();
+    for (number, entry) in oaktree_platform::registry::entries().iter().enumerate() {
+        let place = |part: &'static str| if part.starts_with('{') { "1" } else { part };
+        let path: Vec<&str> = entry.spec.path.split('/').map(place).collect();
+        let path = path.join("/");
+        let method = Method::from_bytes(entry.spec.method.as_str().as_bytes())?;
+        let reads = method == Method::GET;
+        let mut call = Call {
+            method,
+            ..Call::post(&path, "application/json", if reads { "" } else { "{}" })
+        };
+        call.headers.push(("x-forwarded-for", format!("10.0.0.{number}")));
+        let said = match guest.send_as_is(&call).await {
+            Ok(_) => continue,
+            Err(error) => error,
+        };
+        let is_reached = match said.status() {
+            Some(400 | 401) => true,
+            Some(404) => ["organization", "repository"].iter().any(|what| said.to_string().contains(what)),
+            _ => false,
+        };
+        if !is_reached {
+            wrong.push(format!("{} {} {path}: {said}", entry.spec.name, call.method));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.node.stop().await;
+    Ok(())
+}

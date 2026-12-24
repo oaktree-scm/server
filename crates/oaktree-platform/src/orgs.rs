@@ -1,5 +1,6 @@
 use crate::directory::{
-    claim_org_name, forward_org_name, repo_id_by_name, repo_ids_by_name, validate_slug,
+    check_note, check_shown_name, claim_org_name, forward_org_name, repo_id_by_name, repo_ids_by_name,
+    validate_slug,
 };
 use crate::operation::{Changes, Cx, Page, Run, list_page};
 use crate::proposals::check_guard_list;
@@ -337,6 +338,7 @@ impl Run for CreateOrg {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Org, PlatformError> {
         let owner = account_of(cx.permit.subject())?;
         let name = self.display_name.clone().unwrap_or_else(|| self.slug.clone());
+        check_shown_name(&name)?;
         found_org(cx.tx, &self.slug, name, owner, false, cx.now_ns)
     }
 }
@@ -477,6 +479,7 @@ impl Run for UpdateOrg {
             org.slug.clone_from(slug);
         }
         if let Some(name) = &self.display_name {
+            check_shown_name(name)?;
             org.display_name.clone_from(name);
         }
         if let Some(changes) = &self.agent_policy {
@@ -759,6 +762,7 @@ operation! {
 impl Run for SetTeam {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Team, PlatformError> {
         validate_slug(&self.slug)?;
+        check_note(&self.description)?;
         let org = cx.target().clone();
         for account in &self.members {
             if load_member(cx.tx, &org.id, account)?.is_none() {

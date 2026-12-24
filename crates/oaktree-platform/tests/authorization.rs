@@ -303,3 +303,56 @@ fn no_input_is_too_strange_for_an_operation() -> TestResult {
     assert!(answered > 100, "only {answered} inputs were taken");
     Ok(())
 }
+
+#[test]
+fn no_text_is_kept_without_a_limit() -> TestResult {
+    let world = World::new()?;
+    let _olga = world.admin("olga")?;
+    let ana = world.person("ana")?;
+    world.call(&ana, "repo.create", json!({ "org": "ana", "name": "app" }))?;
+    let change = world.change(&ana, "ana", "app", None, &[("src/a", Some("text\n"))])?;
+    let land = json!({ "org": "ana", "repo": "app", "branch": "main", "changes": [change] });
+    world.call(&ana, "change.land", land)?;
+    let options = Options {
+        dry_run: true,
+        idempotency_key: None,
+    };
+    let mut taken = BTreeSet::new();
+    for entry in registry::entries() {
+        let schema = entry.input_schema();
+        let Value::Object(mut plain) = sample(&schema, &schema, "", 0) else {
+            return Err(format!("{} takes no object", entry.spec.name).into());
+        };
+        let fields = schema["properties"].as_object().cloned().unwrap_or_default();
+        for (name, held) in [("org", "ana"), ("repo", "app"), ("revision", "main")] {
+            if fields.contains_key(name) {
+                plain.insert(name.to_string(), json!(held));
+            }
+        }
+        for (field, own) in &fields {
+            let is_kind = |schema: &Value, kind: &str| {
+                let kinds = &schema["type"];
+                *kinds == kind || kinds.as_array().is_some_and(|all| all.contains(&json!(kind)))
+            };
+            let is_list = is_kind(own, "array") && is_kind(&own["items"], "string");
+            for (kind, text) in [("long", "x".repeat(300_000)), ("hidden", "a\u{202e}b".to_string())] {
+                if !is_list && !is_kind(own, "string") {
+                    continue;
+                }
+                let mut input = plain.clone();
+                input.insert(field.clone(), if is_list { json!([text]) } else { json!(text) });
+                let who = match entry.permission {
+                    Some(_) => Requester::SignedIn(&ana.caller),
+                    None => Requester::Anyone("192.0.2.1"),
+                };
+                let result = entry.invoke(&world.service, who, input, &options, world.now());
+                let is_kept = result.is_ok_and(|done| done.value["status"] != "nothing_to_do");
+                if is_kept && entry.spec.method.as_str() != "GET" {
+                    taken.insert(format!("{} {field} {kind}", entry.spec.name));
+                }
+            }
+        }
+    }
+    assert!(taken.is_empty(), "{taken:#?}");
+    Ok(())
+}

@@ -1,7 +1,9 @@
+use crate::directory::check_shown_name;
 use crate::operation::{Cx, Page, Run, list_page};
+use crate::reviews::load_review;
 use crate::{PlatformError, operation};
 use oaktree_auth::{Permissions, active_account};
-use oaktree_core::validate_clean_text;
+use oaktree_core::{contains_forbidden_singleline_char, validate_clean_text};
 use oaktree_crypto::ObjectId;
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
@@ -68,6 +70,9 @@ pub fn check_title(title: &str) -> Result<(), PlatformError> {
         return Err(PlatformError::Validation("a title is needed".to_string()));
     }
     validate_clean_text(title, LONGEST_TITLE)?;
+    if contains_forbidden_singleline_char(title) {
+        return Err(PlatformError::Validation("a title is one line".to_string()));
+    }
     Ok(())
 }
 
@@ -108,6 +113,9 @@ impl Run for CreateIssue {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Issue, PlatformError> {
         check_title(&self.title)?;
         check_body(&self.body)?;
+        for name in self.labels.iter().chain(&self.milestone) {
+            check_shown_name(name)?;
+        }
         let triage = cx.permit.may(Permissions::READ_ORG);
         let sorted = !(self.labels.is_empty() && self.assignees.is_empty() && self.milestone.is_none());
         if sorted && !triage {
@@ -233,13 +241,16 @@ impl Run for UpdateIssue {
             check_assignees(cx.tx, assignees)?;
             issue.assignees.clone_from(assignees);
         }
+        for name in self.labels.iter().flatten().chain(self.milestone.iter().filter(|m| !m.is_empty())) {
+            check_shown_name(name)?;
+        }
         if let Some(labels) = &self.labels {
             issue.labels.clone_from(labels);
         }
         if let Some(milestone) = &self.milestone {
             issue.milestone = Some(milestone.clone()).filter(|m| !m.is_empty());
         }
-        if let Some(state) = self.state {
+        if let Some(state) = self.state.filter(|state| *state != issue.state) {
             issue.state = state;
             let is_closed = state == IssueState::Closed;
             issue.closed_at_ns = is_closed.then_some(cx.now_ns);
@@ -405,6 +416,12 @@ impl Run for SetCampaign {
             return Err(PlatformError::Blocked("only members can run campaigns".to_string()));
         }
         let repo_id = cx.target().id.clone();
+        for number in &self.issues {
+            load_issue(cx.tx, &repo_id, *number)?;
+        }
+        for number in &self.reviews {
+            load_review(cx.tx, &repo_id, *number)?;
+        }
         let before: Option<Campaign> = match self.number {
             Some(number) => Some(
                 cx.tx

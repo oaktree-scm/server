@@ -1,4 +1,4 @@
-use crate::directory::{find_org, repo_id_by_name, validate_slug};
+use crate::directory::{check_shown_name, find_org, repo_id_by_name, validate_slug};
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::orgs::{Member, Role, drop_member, found_org, load_member};
 use crate::repos::add_collaborator;
@@ -110,6 +110,7 @@ pub fn open_account(
     now_ns: i64,
 ) -> Result<Account, PlatformError> {
     validate_slug(id)?;
+    check_shown_name(&display_name)?;
     if id.starts_with("svc.") {
         return Err(PlatformError::Validation(
             "names starting with 'svc.' are kept for service accounts".to_string(),
@@ -274,6 +275,7 @@ operation! {
 
 impl Run for UpdateAccount {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountView, PlatformError> {
+        check_shown_name(&self.display_name)?;
         let mut account = own_account(cx.tx, cx.permit.subject())?;
         account.display_name.clone_from(&self.display_name);
         save_account(cx.tx, &account)?;
@@ -328,6 +330,7 @@ operation! {
 
 impl Run for AddKey {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<KeyView, PlatformError> {
+        check_shown_name(&self.label)?;
         let mut account = unmanaged_account(cx.tx, cx.permit.subject())?;
         let held = &cx.permit.token().claims.limits;
         let wanted = self.limits.resolve(cx.tx, held.permissions)?;
@@ -593,8 +596,10 @@ impl Run for CreateServiceAccount {
         if !self.role.permissions().contains(key.limits.permissions) {
             return Err(PlatformError::Validation("the role does not allow that much".to_string()));
         }
+        let display_name = self.display_name.clone().unwrap_or_else(|| id.clone());
+        check_shown_name(&display_name)?;
         let account = Account {
-            display_name: self.display_name.clone().unwrap_or_else(|| id.clone()),
+            display_name,
             id: id.clone(),
             kind: AccountKind::Service {
                 org_id: org.id.clone(),
@@ -841,6 +846,7 @@ public_operation! {
         permissions: Permissions,
     }
     => DeviceLoginStarted, |input, cx| {
+        check_shown_name(&input.label)?;
         let key = input.public_key.clone();
         Ok(start_device_login(
             cx.tx,

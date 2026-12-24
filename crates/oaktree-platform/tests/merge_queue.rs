@@ -309,5 +309,8 @@ fn anyone_who_may_run_pipelines_can_search_for_a_breakage() -> TestResult {
     let guilty = setup.world.service.engine().derive_tree_manifest(&culprit)?;
     assert!(setup.holds(&guilty, "broken")? && !setup.holds(&guilty, "file-6")?);
     assert_eq!(found["undone_by"], Value::Null);
+    let list = |state: &str| setup.world.call(&setup.bob, "breakage.list", at(json!({ "state": state })));
+    assert_eq!(list("found")?["items"][0]["number"], started["number"]);
+    assert_eq!(list("searching")?["items"], json!([]));
     Ok(())
 }

@@ -5,13 +5,15 @@ use oaktree_auth::{
     AuthError, CapabilityToken, Directory, Grant, Identity, OrgName, OrgRef, Permissions, RepoName, RepoRef,
     Subject, load_account, load_installation, load_policy,
 };
-use oaktree_core::RepoPath;
+use oaktree_core::{RepoPath, contains_forbidden_singleline_char, validate_clean_text};
 use oaktree_storage::Transaction;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 const NAMES: &str = "sys.names";
 const REPO_NAMES: &str = "sys.repo_names";
+const LONGEST_SHOWN_NAME: usize = 200;
+const LONGEST_NOTE: usize = 4000;
 const RESERVED: [&str; 12] = [
     "admin", "api", "auth", "health", "mcp", "oak", "oaktree", "platform", "root", "system", "v1",
     "v2",
@@ -21,6 +23,21 @@ const RESERVED: [&str; 12] = [
 pub struct NameEntry {
     pub id: String,
     pub forwarded: bool,
+}
+
+pub fn check_shown_name(name: &str) -> Result<(), PlatformError> {
+    let is_plain = !contains_forbidden_singleline_char(name) && !name.trim().is_empty();
+    if is_plain && name.len() <= LONGEST_SHOWN_NAME {
+        return Ok(());
+    }
+    Err(PlatformError::Validation(format!(
+        "a name needs 1 to {LONGEST_SHOWN_NAME} letters, on one line and without hidden characters"
+    )))
+}
+
+pub fn check_note(text: &str) -> Result<(), PlatformError> {
+    validate_clean_text(text, LONGEST_NOTE)?;
+    Ok(())
 }
 
 pub fn validate_slug(slug: &str) -> Result<(), PlatformError> {

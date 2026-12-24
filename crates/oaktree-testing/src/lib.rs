@@ -14,8 +14,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod bucket;
+pub mod disk;
 pub mod processes;
 pub mod provider;
+pub mod safekeeping;
 pub mod scrape;
 pub mod workload;
 
@@ -74,6 +76,10 @@ pub struct Bench {
 impl Bench {
     fn depths(&self) -> MutexGuard<'_, HashMap<ObjectId, u64>> {
         self.depths.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn know(&self, change: ObjectId, depth: u64) {
+        self.depths().insert(change, depth);
     }
 
     pub fn change(

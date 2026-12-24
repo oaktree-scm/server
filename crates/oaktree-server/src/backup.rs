@@ -76,7 +76,7 @@ struct Folder {
 
 impl Folder {
     fn open(dir: PathBuf) -> Result<Self, StorageError> {
-        std::fs::create_dir_all(dir.join("points"))?;
+        oaktree_storage::make_dir(&dir.join("points"))?;
         let cas = SegmentCas::open(dir.join("objects"), SegmentCasConfig::default())?;
         Ok(Self { dir, cas })
     }

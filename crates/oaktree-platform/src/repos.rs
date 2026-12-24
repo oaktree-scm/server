@@ -569,7 +569,10 @@ impl Run for SetCollaborator {
                 repo.collaborators.insert(self.account.clone(), role);
             }
             None => {
-                repo.collaborators.remove(&self.account);
+                if repo.collaborators.remove(&self.account).is_none() {
+                    let who = &self.account;
+                    return Err(PlatformError::NotFound(format!("collaborator {who}")));
+                }
             }
         }
         save_repo(cx.tx, &repo)?;

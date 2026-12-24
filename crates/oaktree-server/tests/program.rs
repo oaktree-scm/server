@@ -127,7 +127,7 @@ async fn a_server_told_to_stop_finishes_what_it_started() -> Any<()> {
         writer.check(&ana, &written).await?;
     }
     assert!(total > 100, "only {total} writes were accepted");
-    let log = std::fs::read_to_string(node.dir.join("log"))?;
+    let log = node.said()?;
     assert!(!log.contains("panicked") && !log.contains("ERROR"), "{log}");
     Ok(())
 }

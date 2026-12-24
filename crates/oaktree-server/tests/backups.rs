@@ -2,9 +2,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use oaktree_client::Transport;
 use oaktree_server::backing::{found_cluster, root_key};
 use oaktree_server::backup::{open_vault, over, read_point, restore_backup};
-use oaktree_server::config::{Backups, Bucketed, Clustered, Config};
+use oaktree_server::config::{Backups, Clustered, Config};
 use oaktree_server::node::back_up_once;
 use oaktree_testing::bucket::{FakeBucket, bucketed, real_bucket};
+use oaktree_testing::safekeeping::backups_to;
 use oaktree_testing::{Any, Bench, Person, Server, free_address};
 use oaktree_storage::{ObjectKind, RawCasWireFrame};
 use serde_json::json;
@@ -12,51 +13,6 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-
-fn settings(dir: Option<&Path>, bucket: Option<Bucketed>) -> Backups {
-    Backups {
-        dir: dir.map(Path::to_path_buf),
-        bucket,
-        every_minutes: 60,
-        keep_hours: 48,
-        keep_days: 30,
-    }
-}
-
-async fn back_up(server: &Server, settings: &Backups) -> Any<(String, usize, usize)> {
-    let vault = open_vault(settings).await?;
-    let root = root_key(&server.node.app.config, false)?;
-    let (service, settings) = (Arc::clone(&server.node.app.service), settings.clone());
-    let done = tokio::task::spawn_blocking(move || {
-        back_up_once(&service, vault.as_ref(), &root, &settings)
-    });
-    let (name, saved, _) = done.await??;
-    assert_eq!(saved.missing.len(), 0);
-    Ok((name, saved.new_pieces, saved.new_objects))
-}
-
-async fn restored(
-    from: &Server,
-    settings: &Backups,
-    until: Option<DateTime<Utc>>,
-) -> Any<Server> {
-    let vault = open_vault(settings).await?;
-    let dir = tempfile::tempdir()?;
-    let config = Config {
-        data_dir: dir.path().join("server"),
-        listen: vec![free_address()?],
-        root_key_file: Some(from.node.app.config.data_dir.join("root.key")),
-        cluster: None,
-        ..from.node.app.config.clone()
-    };
-    let root = root_key(&config, false)?;
-    let own = config.clone();
-    let done = tokio::task::spawn_blocking(move || {
-        restore_backup(&own, vault.as_ref(), &root, None, until)
-    });
-    assert!(done.await??.records > 20);
-    Server::open_in(dir, config).await
-}
 
 async fn check(server: &Server, who: &Person, files: &[(&str, bool)], issues: usize) -> Any<()> {
     let client = server.client(&who.name, &who.key, Transport::Http2)?;
@@ -97,14 +53,14 @@ async fn there_and_back(settings: Backups, is_clustered: bool) -> Any<()> {
         files.iter().map(|(path, text)| (path.as_str(), Some(text.as_slice()))).collect();
     let one = ana.land("ana", "app", bench.change("ana", &ana.key, None, &files, "One")?).await?;
     ana.ask("issue.create", json!({ "org": "ana", "repo": "app", "title": "First" })).await?;
-    let (first, pieces, objects) = back_up(&server, &settings).await?;
+    let (first, pieces, objects) = server.back_up(&settings).await?;
     assert!(pieces > 0 && objects > 600, "{pieces} {objects}");
 
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let two = bench.change("ana", &ana.key, Some(one), &[("late.txt", Some(b"late\n"))], "Two")?;
     ana.land("ana", "app", two).await?;
     ana.ask("issue.create", json!({ "org": "ana", "repo": "app", "title": "Second" })).await?;
-    let (second, later_pieces, later_objects) = back_up(&server, &settings).await?;
+    let (second, later_pieces, later_objects) = server.back_up(&settings).await?;
     assert!(later_pieces < pieces.max(8), "{later_pieces} of {pieces}");
     assert!((3..20).contains(&later_objects), "{later_objects}");
     assert!(first < second);
@@ -117,13 +73,13 @@ async fn there_and_back(settings: Backups, is_clustered: bool) -> Any<()> {
         Ok::<_, oaktree_server::ServerError>(read_point(vault.as_ref(), &root, &first)?.taken_at)
     })
     .await??;
-    let latest = restored(&server, &settings, None).await?;
+    let latest = server.restored(&settings, None).await?;
     check(&latest, &ana, &[("dir3/f3.txt", true), ("late.txt", true)], 2).await?;
     latest.stop().await;
-    let earlier = restored(&server, &settings, Some(taken_at)).await?;
+    let earlier = server.restored(&settings, Some(taken_at)).await?;
     check(&earlier, &ana, &[("dir3/f3.txt", true), ("late.txt", false)], 1).await?;
     earlier.stop().await;
-    assert!(restored(&server, &settings, Some(taken_at - TimeDelta::hours(1))).await.is_err());
+    assert!(server.restored(&settings, Some(taken_at - TimeDelta::hours(1))).await.is_err());
     server.stop().await;
     Ok(())
 }
@@ -131,13 +87,13 @@ async fn there_and_back(settings: Backups, is_clustered: bool) -> Any<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_is_restored_as_it_was_at_either_backup() -> Any<()> {
     let dir = tempfile::tempdir()?;
-    there_and_back(settings(Some(dir.path()), None), false).await
+    there_and_back(backups_to(Some(dir.path()), None), false).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cluster_is_restored_from_a_bucket() -> Any<()> {
     let (fake, dir) = (FakeBucket::start().await?, tempfile::tempdir()?);
-    there_and_back(settings(None, Some(bucketed(&fake.url, dir.path(), "backups")?)), true).await
+    there_and_back(backups_to(None, Some(bucketed(&fake.url, dir.path(), "backups")?)), true).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -146,20 +102,20 @@ async fn a_cluster_is_restored_from_a_real_bucket() -> Any<()> {
     let dir = tempfile::tempdir()?;
     let prefix = format!("backups-{}", std::process::id());
     let bucket = bucketed(&real_bucket()?, dir.path(), &prefix)?;
-    there_and_back(settings(None, Some(bucket)), true).await
+    there_and_back(backups_to(None, Some(bucket)), true).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_can_bring_a_new_root_key() -> Any<()> {
     let dir = tempfile::tempdir()?;
-    let rules = settings(Some(&dir.path().join("backups")), None);
+    let rules = backups_to(Some(&dir.path().join("backups")), None);
     let server = Server::start().await?;
     let ana = server.person("ana").await?;
     ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
     let bench = Bench::default();
     let one = bench.change("ana", &ana.key, None, &[("a.txt", Some(b"one\n"))], "One")?;
     ana.land("ana", "app", one).await?;
-    back_up(&server, &rules).await?;
+    server.back_up(&rules).await?;
     let old = root_key(&server.node.app.config, false)?;
     let place = dir.path().join("again");
     let config = Config {
@@ -191,7 +147,7 @@ fn old_backups_thin_out_to_one_a_day_and_then_go() -> Any<()> {
         .rev()
         .map(|hours| (now - TimeDelta::hours(hours)).format("%Y%m%dT%H%M%SZ").to_string())
         .collect();
-    let rules = settings(Some(Path::new("x")), None);
+    let rules = backups_to(Some(Path::new("x")), None);
     let gone = over(&names, &rules, now);
     let kept: Vec<&String> = names.iter().filter(|name| !gone.contains(name)).collect();
     assert!((76..=80).contains(&kept.len()), "{}", kept.len());
@@ -202,21 +158,21 @@ fn old_backups_thin_out_to_one_a_day_and_then_go() -> Any<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_old_backups_keeps_what_the_others_need() -> Any<()> {
     let dir = tempfile::tempdir()?;
-    let rules = settings(Some(dir.path()), None);
+    let rules = backups_to(Some(dir.path()), None);
     let server = Server::start().await?;
     let ana = server.person("ana").await?;
     ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
     let bench = Bench::default();
     let one = bench.change("ana", &ana.key, None, &[("a.txt", Some(b"one\n"))], "One")?;
     ana.land("ana", "app", one).await?;
-    let (name, ..) = back_up(&server, &rules).await?;
+    let (name, ..) = server.back_up(&rules).await?;
     let points = dir.path().join("points");
     std::fs::rename(points.join(format!("{name}.json")), points.join("20200101T000000Z.json"))?;
-    back_up(&server, &rules).await?;
+    server.back_up(&rules).await?;
     let vault = open_vault(&rules).await?;
     assert_eq!(vault.points()?.len(), 1);
     drop(vault);
-    let again = restored(&server, &rules, None).await?;
+    let again = server.restored(&rules, None).await?;
     check(&again, &ana, &[("a.txt", true)], 0).await?;
     again.stop().await;
     server.stop().await;
@@ -226,7 +182,7 @@ async fn removing_old_backups_keeps_what_the_others_need() -> Any<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_one_backup_could_not_read_the_next_one_saves() -> Any<()> {
     let dir = tempfile::tempdir()?;
-    let rules = settings(Some(dir.path()), None);
+    let rules = backups_to(Some(dir.path()), None);
     let server = Server::start().await?;
     let ana = server.person("ana").await?;
     ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
@@ -256,13 +212,13 @@ async fn what_one_backup_could_not_read_the_next_one_saves() -> Any<()> {
     for _ in 0..2 {
         assert_eq!(back_up().await?.missing, BTreeSet::from([chunk.id]));
     }
-    let again = restored(&server, &rules, None).await?;
+    let again = server.restored(&rules, None).await?;
     check(&again, &ana, &[("a.txt", false), ("b.txt", true)], 0).await?;
     again.stop().await;
     cas.put_raw_wire_batch_verified(std::slice::from_ref(&chunk))?;
     let saved = back_up().await?;
     assert_eq!((saved.missing.len(), saved.new_objects), (0, 1));
-    let again = restored(&server, &rules, None).await?;
+    let again = server.restored(&rules, None).await?;
     check(&again, &ana, &[("a.txt", true), ("b.txt", true)], 0).await?;
     again.stop().await;
     server.stop().await;
