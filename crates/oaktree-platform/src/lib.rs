@@ -126,7 +126,9 @@ fn storage_kind(error: &StorageError) -> ErrorKind {
         StorageError::Conflict(_)
         | StorageError::CasMismatch { .. }
         | StorageError::WormImmutableRef(_) => ErrorKind::Conflict,
-        StorageError::StoreBusy(_) | StorageError::StoreUnavailable(_) => ErrorKind::Unavailable,
+        StorageError::StoreBusy(_)
+        | StorageError::StoreUnavailable(_)
+        | StorageError::Unavailable(_) => ErrorKind::Unavailable,
         StorageError::Core(_) => ErrorKind::Invalid,
         _ => ErrorKind::Internal,
     }

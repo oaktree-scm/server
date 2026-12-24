@@ -48,6 +48,8 @@ Fewer than half of its copies can be reached. Nothing is lost, but the repositor
 3. If a server is gone for good and the others still answer, remove it with `--lost`.
 4. If most copies are gone for good, restore the last backup into a new cluster.
 
-## Known limit
+## Known limits
 
-A change that was already on its way when a shared record changed (a member removed, a token revoked) can still finish just after it.
+- A change that was already on its way when a shared record changed (a member removed, a token revoked) can still finish just after it.
+- A signed request proof is good for a minute, and only the server that saw it remembers it. Someone who could read a request inside its encrypted connection could repeat it at another server during that time.
+- The number of shards is fixed when the cluster is founded. Servers can be added and removed; shards cannot be split.

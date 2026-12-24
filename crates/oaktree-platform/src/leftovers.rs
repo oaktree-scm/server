@@ -2,7 +2,7 @@ use crate::objects::{KEPT, POOL};
 use crate::{PlatformError, PlatformService};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::ancestry::LINKS;
-use oaktree_storage::{Collected, DERIVED, DerivedSlot, parse_object_id};
+use oaktree_storage::{Collected, DERIVED, DerivedSlot, derived_subject, parse_object_id};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -12,15 +12,11 @@ fn last_id(key: &str) -> Result<ObjectId, PlatformError> {
     Ok(key.rsplit(['/', '\0']).next().unwrap_or(key).parse::<ObjectId>()?)
 }
 
-fn subject_of(derived: &str) -> Result<ObjectId, PlatformError> {
-    Ok(derived.split('\0').nth(2).unwrap_or(derived).parse::<ObjectId>()?)
-}
-
 impl PlatformService {
     fn subjects_nobody_has(&self) -> Result<HashSet<ObjectId>, PlatformError> {
         let mut subjects = HashSet::new();
         self.catalog().visit(&format!("{DERIVED}\0"), |key, _| {
-            subjects.insert(subject_of(key)?);
+            subjects.insert(derived_subject(key)?);
             Ok::<_, PlatformError>(())
         })?;
         self.catalog().visit(&format!("{POOL}\0"), |key, _| {
@@ -37,7 +33,7 @@ impl PlatformService {
         let gone = self.subjects_nobody_has()?;
         let mut over = Vec::new();
         self.catalog().visit(&format!("{DERIVED}\0"), |key, value| {
-            if gone.contains(&subject_of(key)?) {
+            if gone.contains(&derived_subject(key)?) {
                 over.push(key.to_string());
             } else {
                 among.remove(&parse_object_id(value)?);

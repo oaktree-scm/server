@@ -4,11 +4,13 @@ use oaktree_server::config::{Bucketed, Clustered, Config};
 use oaktree_platform::PlatformError;
 use oaktree_server::bucket::Tidied;
 use oaktree_server::now_ns;
+use oaktree_storage::placement::SHARED;
 use oaktree_storage::{Copies, ObjectKind, RawCasWireFrame, StorageError};
 use oaktree_testing::bucket::{FakeBucket, KEY_ID, NAME};
 use oaktree_testing::{Any, Bench, Person, Server, free_address};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use oaktree_crypto::ObjectId;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -115,6 +117,65 @@ async fn a_single_server_grows_into_a_cluster_and_survives_losing_a_node() -> An
     assert_eq!(made["number"], 2);
     third.stop().await;
     second.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_machine_holds_a_full_copy() -> Any<()> {
+    const COPIES: usize = 3;
+    let (dir, mut config) = Server::start().await?.stop().await;
+    config.cluster = Some(clustered(&[])?);
+    found_cluster(&config).await?;
+    let mut servers = vec![Server::open_in(dir, config).await?];
+    for _ in 1..5 {
+        servers.push(join(&servers[0]).await?);
+        settle(&servers[0], servers.len()).await?;
+    }
+    let ana = servers[0].person("ana").await?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
+    let files: Vec<(String, String)> =
+        (0..400).map(|n| (format!("d{}/f{n}", n % 10), format!("file {n}\n"))).collect();
+    let files: Vec<(&str, Option<&[u8]>)> =
+        files.iter().map(|(path, text)| (path.as_str(), Some(text.as_bytes()))).collect();
+    let made = Bench::default().change("ana", &ana.key, None, &files, "Many files")?;
+    let wanted: HashSet<_> = made.frames.iter().map(|frame| frame.id).collect();
+    ana.land("ana", "app", made).await?;
+    let started = Instant::now();
+    loop {
+        let mut held: HashMap<ObjectId, usize> = HashMap::new();
+        let mut most = 0;
+        for server in &servers {
+            let service = server.node.app.service.clone();
+            tokio::task::spawn_blocking(move || service.remove_unused_objects(Duration::ZERO)).await??;
+            let ids = server.node.app.service.cas().ids();
+            let own: Vec<ObjectId> = ids.into_iter().filter(|id| wanted.contains(id)).collect();
+            most = most.max(own.len());
+            own.into_iter().for_each(|id| *held.entry(id).or_default() += 1);
+        }
+        let is_even = held.len() == wanted.len() && held.values().all(|copies| *copies == COPIES);
+        if is_even {
+            assert!(most < wanted.len() * 3 / 4, "one node holds {most} of {}", wanted.len());
+            break;
+        }
+        let few = wanted.iter().filter(|id| held.get(id).is_none_or(|copies| *copies < 2)).count();
+        assert_eq!(few, 0, "too few copies");
+        assert!(started.elapsed() < Duration::from_secs(60), "the copies never evened out");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let layout = servers[0].node.app.cluster.as_ref().ok_or("no cluster")?.layout()?;
+    let mut places = layout.places.clone();
+    places.remove(&SHARED);
+    assert!(places.values().all(|place| place.nodes.len() == COPIES), "{places:?}");
+    for node in layout.nodes.keys() {
+        let here = places.values().filter(|place| place.nodes.contains(node)).count();
+        assert!(here < places.len(), "node {node} has every shard: {places:?}");
+    }
+    for server in &servers {
+        assert_eq!(read(&at(server, &ana)?, "d7/f7").await?, "file 7\n");
+    }
+    for server in servers {
+        server.stop().await;
+    }
     Ok(())
 }
 

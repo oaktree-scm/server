@@ -10,19 +10,25 @@ use std::time::{Duration, Instant};
 const PATIENCE: Duration = Duration::from_secs(4);
 const CHECKS_AT_ONCE: usize = 16;
 
-#[derive(Default)]
 pub struct Gaps {
-    last: Mutex<Option<Instant>>,
+    last: Mutex<Instant>,
     longest_ms: AtomicU64,
+}
+
+impl Default for Gaps {
+    fn default() -> Self {
+        Self {
+            last: Mutex::new(Instant::now()),
+            longest_ms: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Gaps {
     fn note(&self) {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(last) = *last {
-            self.longest_ms.fetch_max(last.elapsed().as_millis() as u64, Ordering::Relaxed);
-        }
-        *last = Some(Instant::now());
+        self.longest_ms.fetch_max(last.elapsed().as_millis() as u64, Ordering::Relaxed);
+        *last = Instant::now();
     }
 
     pub fn longest(&self) -> Duration {
@@ -86,6 +92,7 @@ impl Writer {
             }
             tokio::time::sleep(self.pause).await;
         }
+        gaps.note();
         Ok(written)
     }
 
