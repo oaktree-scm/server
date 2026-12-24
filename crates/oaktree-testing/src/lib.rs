@@ -7,7 +7,7 @@ use oaktree_storage::{ObjectKind, RawCasWireFrame, encode_blob};
 use serde_json::{Value, json};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -36,8 +36,19 @@ pub struct Made {
     pub frames: Vec<RawCasWireFrame>,
 }
 
+const PORTS: std::ops::Range<u16> = 12_000..32_000;
+
 pub fn free_address() -> Any<SocketAddr> {
-    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?)
+    for _ in 0..1000 {
+        let mut raw = [0; 2];
+        oaktree_crypto::fill_random(&mut raw)?;
+        let port = PORTS.start + u16::from_le_bytes(raw) % (PORTS.end - PORTS.start);
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        if TcpListener::bind(address).is_ok() && UdpSocket::bind(address).is_ok() {
+            return Ok(address);
+        }
+    }
+    Err("there is no free port".into())
 }
 
 #[derive(Default)]

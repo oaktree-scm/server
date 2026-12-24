@@ -14,8 +14,6 @@ pub const VOUCHED: &str = "repo.vouched";
 pub const PROOFS: &str = "repo.proofs";
 pub const KEPT: &str = "repo.kept";
 pub const STORED: &str = "repo.stored_bytes";
-const UPLOADED: &str = "sys.uploaded_bytes";
-const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 const DEEPEST_FORK: usize = 64;
 pub const LARGEST_FETCH: usize = 4096;
 pub const LARGEST_SENT_ALONG: u64 = 8 << 20;
@@ -383,32 +381,6 @@ impl PlatformService {
         Ok(())
     }
 
-    pub fn forget_old_upload_counts(&self, now_ns: i64) -> Result<usize, PlatformError> {
-        let today = now_ns.div_euclid(NANOS_PER_DAY);
-        Ok(self.catalog().sweep(UPLOADED, |place, _: &u64| {
-            let day = place.rsplit_once('/').and_then(|(_, day)| day.parse::<i64>().ok());
-            day.is_none_or(|day| day < today)
-        })?)
-    }
-
-    pub fn count_upload(
-        &self,
-        tx: &mut Transaction,
-        sponsor: &str,
-        bytes: u64,
-        now_ns: i64,
-    ) -> Result<(), PlatformError> {
-        let today = format!("{sponsor}/{}", now_ns.div_euclid(NANOS_PER_DAY));
-        let total = tx.get::<u64>(UPLOADED, &today)?.unwrap_or(0).saturating_add(bytes);
-        if total > self.settings().upload_bytes_per_day {
-            return Err(AuthError::RateLimited {
-                retry_after_ms: 3_600_000,
-            }
-            .into());
-        }
-        Ok(tx.put(UPLOADED, &today, &total)?)
-    }
-
     pub fn store_upload<A: Action>(
         &self,
         permit: &Permit<A, RepoRef>,
@@ -429,7 +401,7 @@ impl PlatformService {
         let repo_id = &permit.target().id;
         let sponsor = permit.sponsor();
         let incoming: u64 = frames.iter().map(|f| u64::from(f.raw_len)).sum();
-        self.catalog().look(|tx| self.count_upload(tx, &sponsor, incoming, now_ns))?;
+        self.count_upload(&sponsor, incoming, now_ns)?;
         self.cas().put_raw_wire_batch_verified(frames)?;
         let (added, _) = self.catalog().transact(|tx| -> Result<_, PlatformError> {
             let repo = require_repo(tx, repo_id)?;
@@ -458,7 +430,6 @@ impl PlatformService {
                 }
                 tx.put(STORED, repo_id, &total)?;
             }
-            self.count_upload(tx, &sponsor, incoming, now_ns)?;
             Ok(added)
         })?;
         Ok(added)

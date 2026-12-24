@@ -16,3 +16,13 @@ With the server stopped, this reads everything at once:
 ```sh
 oak-server check --config /etc/oak/server.toml
 ```
+
+## The log of a server is damaged
+
+The server refuses to start and names the file and the place. Its log holds what it promised to the other servers, so it must not go on with a part missing. Nothing is lost while the others run.
+
+1. Remove it on one of the others with `cluster remove` and `--lost`; see `oak-server guide cluster`.
+2. Check the disk, and empty the data directory. Keep `root.key` and the settings.
+3. Start it again with `join`. It copies everything from the others.
+
+Damage to the very last write looks the same as a write that power loss cut short. It is dropped, and the server fetches it from the others.

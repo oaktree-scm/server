@@ -202,3 +202,42 @@ async fn contents_live_in_a_bucket_and_unused_ones_are_removed_carefully() -> An
     server.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_one_server_accepted_every_server_knows_at_once() -> Any<()> {
+    let (dir, mut config) = Server::start().await?.stop().await;
+    config.cluster = Some(clustered(&[])?);
+    found_cluster(&config).await?;
+    let first = Server::open_in(dir, config).await?;
+    let ana = first.person("ana").await?;
+    let ben = first.person("ben").await?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app", "visibility": "private" })).await?;
+    let (second, third) = (join(&first).await?, join(&first).await?);
+    settle(&first, 3).await?;
+    let everywhere = |who: &Person| -> Any<Vec<Person>> {
+        [&first, &second, &third].into_iter().map(|server| at(server, who)).collect()
+    };
+    let (anas, bens) = (everywhere(&ana)?, everywhere(&ben)?);
+    let bench = Bench::default();
+    let mut tip = None;
+    for round in 0..45 {
+        let text = format!("round {round}\n");
+        let files = [("a.txt", Some(text.as_bytes()))];
+        let change = bench.change("ana", &ana.key, tip, &files, "Next")?;
+        tip = Some(anas[round % 3].land("ana", "app", change).await?);
+        for person in anas.iter().cycle().skip(round + 1).take(2) {
+            assert_eq!(read(person, "a.txt").await?, json!(text), "round {round}");
+        }
+        let ben_as = |role: Option<&str>| {
+            json!({ "org": "ana", "repo": "app", "account": "ben", "role": role })
+        };
+        let (gives, takes) = (&anas[(round + 1) % 3], &anas[(round + 2) % 3]);
+        gives.ask("collaborator.set", ben_as(Some("read"))).await?;
+        assert_eq!(read(&bens[round % 3], "a.txt").await?, json!(text), "round {round}");
+        takes.ask("collaborator.set", ben_as(None)).await?;
+        for person in &bens {
+            assert!(read(person, "a.txt").await.is_err(), "round {round}");
+        }
+    }
+    Ok(())
+}

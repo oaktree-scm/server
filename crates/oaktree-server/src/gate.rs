@@ -19,6 +19,7 @@ use http_body_util::BodyExt;
 use oaktree_auth::{AuthError, Caller, Presented, random_id};
 use oaktree_platform::operation::Options;
 use oaktree_platform::{ErrorKind, PlatformError, PlatformService};
+use oaktree_storage::freshness::Since;
 use oaktree_protocol::{
     DRY_RUN, ErrorBody, Failure, IDEMPOTENCY_KEY, PROOF,
 };
@@ -61,6 +62,10 @@ pub fn scratch_dir(config: &Config) -> PathBuf {
     config.data_dir.join("scratch")
 }
 
+tokio::task_local! {
+    static SINCE: Since;
+}
+
 impl App {
     pub fn does_shared_work(&self) -> bool {
         self.cluster.as_ref().is_none_or(|cluster| cluster.leads_shared())
@@ -100,7 +105,8 @@ impl App {
         work: impl FnOnce(&PlatformService) -> Result<T, PlatformError> + Send + 'static,
     ) -> Result<T, Refusal> {
         let service = Arc::clone(&self.service);
-        match tokio::task::spawn_blocking(move || work(&service)).await {
+        let since = SINCE.try_with(Since::clone).unwrap_or_default();
+        match tokio::task::spawn_blocking(move || since.during(|| work(&service))).await {
             Ok(result) => Ok(result?),
             Err(crash) => Err(Refusal::internal(&crash.to_string())),
         }
@@ -379,7 +385,10 @@ pub async fn around(State(app): State<Arc<App>>, request: Request, next: Next) -
         .map_or_else(|| "none".to_string(), |path| path.as_str().to_string());
     let mut response = match Arc::clone(&app.requests).try_acquire_owned() {
         Err(_) => Refusal::wait(ErrorKind::Unavailable, "the server is busy", 1000).into_response(),
-        Ok(turn) => match AssertUnwindSafe(next.run(request)).catch_unwind().await {
+        Ok(turn) => match AssertUnwindSafe(SINCE.scope(Since::default(), next.run(request)))
+            .catch_unwind()
+            .await
+        {
             Ok(response) => holding(response, turn),
             Err(_) => Refusal::internal("a handler panicked").into_response(),
         },

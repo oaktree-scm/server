@@ -66,7 +66,7 @@ const fn everywhere(
     }
 }
 
-pub const CHORES: [Chore; 19] = [
+pub const CHORES: [Chore; 20] = [
     everywhere("get landings ready", Pace::EverySecond, PlatformService::get_landings_ready),
     once("collect webhook news", Pace::EverySecond, PlatformService::collect_webhook_news),
     once("send webhooks", Pace::EverySecond, PlatformService::send_due_webhooks),
@@ -75,6 +75,7 @@ pub const CHORES: [Chore; 19] = [
     everywhere("record refusals", Pace::EverySecond, |service, now_ns| {
         Ok(service.auth().denials().flush(service.catalog(), now_ns)?)
     }),
+    everywhere("share upload counts", Pace::EverySecond, PlatformService::share_upload_counts),
     once("seal audit logs", Pace::EveryMinute, |service, now_ns| {
         Ok(seal_audit_logs(service.catalog(), service.keys(), now_ns)?)
     }),

@@ -234,9 +234,11 @@ impl PlatformService {
         bytes: &[u8],
         now_ns: i64,
     ) -> Result<u64, PlatformError> {
-        self.with_upload(caller, name, id, now_ns, |_, _, _, _| Ok(()))?;
+        let sponsor =
+            self.with_upload(caller, name, id, now_ns, |_, permit, _, _| Ok(permit.sponsor()))?;
+        self.count_upload(&sponsor, bytes.len() as u64, now_ns)?;
         let part = self.cas().put_blob_bytes(bytes)?;
-        self.with_upload(caller, name, id, now_ns, |tx, permit, place, mut upload| {
+        self.with_upload(caller, name, id, now_ns, |tx, _, place, mut upload| {
             if upload.size != from {
                 return Err(PlatformError::Conflict(format!(
                     "{} bytes have arrived; continue from there",
@@ -250,7 +252,6 @@ impl PlatformService {
             if upload.size > LARGEST_BLOB || upload.parts.len() >= MOST_PARTS {
                 return Err(PlatformError::Validation("this layer is too large".to_string()));
             }
-            self.count_upload(tx, &permit.sponsor(), bytes.len() as u64, now_ns)?;
             upload.parts.push(part);
             tx.put(UPLOADS, place, &upload)?;
             Ok(upload.size)

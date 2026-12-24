@@ -44,6 +44,7 @@ pub mod reviews;
 pub mod runners;
 pub mod secrets;
 pub mod sso;
+pub mod upload_counts;
 pub mod webhooks;
 
 use egress::{Egress, NoEgress};
@@ -235,6 +236,7 @@ pub struct PlatformService {
     settings: Settings,
     egress: Arc<dyn Egress>,
     landings: Arc<readiness::Landings>,
+    upload_counts: Arc<upload_counts::UploadCounts>,
 }
 
 impl PlatformService {
@@ -264,6 +266,7 @@ impl PlatformService {
             settings,
             egress: Arc::new(NoEgress),
             landings: Arc::default(),
+            upload_counts: Arc::default(),
         })
     }
 
@@ -293,6 +296,10 @@ impl PlatformService {
 
     pub fn landings(&self) -> &Arc<readiness::Landings> {
         &self.landings
+    }
+
+    fn upload_counts(&self) -> &upload_counts::UploadCounts {
+        &self.upload_counts
     }
 
     pub fn auth(&self) -> &Arc<AuthEngine> {
