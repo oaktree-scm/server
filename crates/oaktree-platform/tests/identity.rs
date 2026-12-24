@@ -75,6 +75,31 @@ fn world() -> Any<(World, Arc<Provider>, Person)> {
     Ok((world, provider, ana))
 }
 
+#[test]
+fn one_address_opens_only_so_many_accounts_a_day() -> TestResult {
+    let world = World::with(Settings {
+        open_sign_up: true,
+        sign_ups_per_address_per_day: 2,
+        ..Settings::default()
+    })?;
+    let ana = world.admin("ana")?;
+    let sign_up = |name: &str, code: Option<&Value>| -> Any<Option<ErrorKind>> {
+        let key = HybridKeypair::generate()?.public_key();
+        let asked = json!({ "account": name, "public_key": key, "code": code });
+        Ok(kind_of(world.call_public("account.register", fields(asked))))
+    };
+    assert_eq!(sign_up("one", None)?, None);
+    assert_eq!(sign_up("one", None)?, Some(ErrorKind::Conflict));
+    assert_eq!(sign_up("two", None)?, None);
+    assert_eq!(sign_up("three", None)?, Some(ErrorKind::RateLimited));
+    let invited = world.call(&ana, "account.invite", json!({}))?;
+    assert_eq!(sign_up("four", Some(&invited["code"]))?, None);
+    world.advance(24 * 3600);
+    world.service.forget_old_counts(world.now())?;
+    assert_eq!(sign_up("three", None)?, None);
+    Ok(())
+}
+
 fn fields(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(fields) => fields,

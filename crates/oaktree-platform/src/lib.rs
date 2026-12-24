@@ -45,7 +45,7 @@ pub mod reviews;
 pub mod runners;
 pub mod secrets;
 pub mod sso;
-pub mod upload_counts;
+pub mod daily_counts;
 pub mod webhooks;
 
 use egress::{Egress, NoEgress};
@@ -206,6 +206,7 @@ impl PlatformError {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub open_sign_up: bool,
+    pub sign_ups_per_address_per_day: u32,
     pub public_url: String,
     pub rates: GcraConfig,
     pub upload_bytes_per_day: u64,
@@ -219,6 +220,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             open_sign_up: false,
+            sign_ups_per_address_per_day: 100,
             public_url: "https://localhost:8443".to_string(),
             rates: GcraConfig::default(),
             upload_bytes_per_day: 1 << 40,
@@ -239,7 +241,7 @@ pub struct PlatformService {
     settings: Settings,
     egress: Arc<dyn Egress>,
     landings: Arc<readiness::Landings>,
-    upload_counts: Arc<upload_counts::UploadCounts>,
+    upload_counts: Arc<daily_counts::UploadCounts>,
     sending: webhooks::Sending,
 }
 
@@ -307,7 +309,7 @@ impl PlatformService {
         &self.landings
     }
 
-    fn upload_counts(&self) -> &upload_counts::UploadCounts {
+    fn upload_counts(&self) -> &daily_counts::UploadCounts {
         &self.upload_counts
     }
 

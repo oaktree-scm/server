@@ -92,7 +92,7 @@ pub const CHORES: [Chore; 20] = [
     once("forget old requests", Pace::EveryHour, PlatformService::forget_old_requests),
     once("forget old deliveries", Pace::EveryHour, PlatformService::forget_old_deliveries),
     once("forget stale uploads", Pace::EveryHour, PlatformService::forget_stale_image_uploads),
-    once("forget upload counts", Pace::EveryHour, PlatformService::forget_old_upload_counts),
+    once("forget daily counts", Pace::EveryHour, PlatformService::forget_old_counts),
     once("purge deleted repositories", Pace::EveryHour, PlatformService::purge_deleted_repos),
     once("erase closed organizations", Pace::EveryHour, PlatformService::erase_closed_orgs),
     once("rewrap secrets", Pace::EveryHour, PlatformService::rewrap_all_secrets),

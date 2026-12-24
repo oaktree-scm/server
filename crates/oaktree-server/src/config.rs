@@ -185,6 +185,7 @@ pub struct Limits {
     pub requests_per_second: u64,
     pub burst: u64,
     pub upload_bytes_per_day: u64,
+    pub sign_ups_per_address_per_day: u32,
     pub hosted_jobs_per_org: usize,
     pub repos_per_org: usize,
     pub bytes_per_repo: u64,
@@ -207,6 +208,7 @@ impl Default for Limits {
             requests_per_second: rates.requests_per_second,
             burst: rates.burst_capacity,
             upload_bytes_per_day: settings.upload_bytes_per_day,
+            sign_ups_per_address_per_day: settings.sign_ups_per_address_per_day,
             hosted_jobs_per_org: settings.hosted_jobs_per_org,
             repos_per_org: settings.repos_per_org,
             bytes_per_repo: settings.bytes_per_repo,
@@ -294,6 +296,7 @@ impl Config {
                 ..GcraConfig::default()
             },
             upload_bytes_per_day: self.limits.upload_bytes_per_day,
+            sign_ups_per_address_per_day: self.limits.sign_ups_per_address_per_day,
             egress: EgressRules {
                 allow_private_networks: self.allow_private_networks,
             },

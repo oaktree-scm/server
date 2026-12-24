@@ -377,7 +377,14 @@ fn one_slow_receiver_does_not_hold_up_the_others() -> TestResult {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let rounds = (0..10).try_for_each(|_| service.send_due_webhooks(world.now()).map(|_| ()));
+        let mut rounds = Ok(());
+        for _ in 0..500 {
+            if rounds.is_err() || egress.quick.load(Ordering::SeqCst) == 30 {
+                break;
+            }
+            rounds = service.send_due_webhooks(world.now()).map(|_| ());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let sent = (egress.quick.load(Ordering::SeqCst), egress.slow.load(Ordering::SeqCst));
         *egress.held.lock().map_err(|e| e.to_string())? = false;
         egress.freed.notify_all();

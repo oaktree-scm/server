@@ -761,7 +761,10 @@ public_operation! {
                 }
                 held.platform_admin
             }
-            None if cx.service.settings().open_sign_up => false,
+            None if cx.service.settings().open_sign_up => {
+                cx.service.count_sign_up(cx.tx, cx.peer, cx.now_ns)?;
+                false
+            }
             None => {
                 return Err(PlatformError::Blocked(
                     "you need an invitation code to open an account here; ask whoever runs this server, \

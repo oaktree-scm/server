@@ -1,11 +1,24 @@
 use crate::{PlatformError, PlatformService};
 use oaktree_auth::AuthError;
+use oaktree_storage::Transaction;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 const UPLOADED: &str = "sys.uploaded_bytes";
+const SIGN_UPS: &str = "sys.sign_ups";
 const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 const SHARE_AT_ONCE: usize = 200;
+
+fn day_of(who: &str, now_ns: i64) -> String {
+    format!("{who}/{}", now_ns.div_euclid(NANOS_PER_DAY))
+}
+
+fn used_up() -> PlatformError {
+    AuthError::RateLimited {
+        retry_after_ms: 3_600_000,
+    }
+    .into()
+}
 
 #[derive(Default)]
 pub struct UploadCounts(Mutex<HashMap<String, u64>>);
@@ -23,21 +36,32 @@ impl UploadCounts {
 }
 
 impl PlatformService {
+    pub(crate) fn count_sign_up(
+        &self,
+        tx: &mut Transaction,
+        peer: &str,
+        now_ns: i64,
+    ) -> Result<(), PlatformError> {
+        let today = day_of(peer, now_ns);
+        let before: u32 = tx.get(SIGN_UPS, &today)?.unwrap_or(0);
+        if before >= self.settings().sign_ups_per_address_per_day {
+            return Err(used_up());
+        }
+        Ok(tx.put(SIGN_UPS, &today, &(before + 1))?)
+    }
+
     pub fn count_upload(
         &self,
         sponsor: &str,
         bytes: u64,
         now_ns: i64,
     ) -> Result<(), PlatformError> {
-        let today = format!("{sponsor}/{}", now_ns.div_euclid(NANOS_PER_DAY));
+        let today = day_of(sponsor, now_ns);
         let shared: Option<u64> = self.catalog().look(|tx| tx.get(UPLOADED, &today))?;
         let mut unshared = self.upload_counts().unshared();
         let own = unshared.get(&today).copied().unwrap_or(0).saturating_add(bytes);
         if shared.unwrap_or(0).saturating_add(own) > self.settings().upload_bytes_per_day {
-            return Err(AuthError::RateLimited {
-                retry_after_ms: 3_600_000,
-            }
-            .into());
+            return Err(used_up());
         }
         unshared.insert(today, own);
         Ok(())
@@ -65,11 +89,13 @@ impl PlatformService {
         outcome
     }
 
-    pub fn forget_old_upload_counts(&self, now_ns: i64) -> Result<usize, PlatformError> {
+    pub fn forget_old_counts(&self, now_ns: i64) -> Result<usize, PlatformError> {
         let today = now_ns.div_euclid(NANOS_PER_DAY);
-        Ok(self.catalog().sweep(UPLOADED, |place, _: &u64| {
+        let is_old = |place: &str| {
             let day = place.rsplit_once('/').and_then(|(_, day)| day.parse::<i64>().ok());
             day.is_none_or(|day| day < today)
-        })?)
+        };
+        let uploads = self.catalog().sweep(UPLOADED, |place, _: &u64| is_old(place))?;
+        Ok(uploads + self.catalog().sweep(SIGN_UPS, |place, _: &u32| is_old(place))?)
     }
 }
