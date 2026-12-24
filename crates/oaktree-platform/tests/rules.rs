@@ -335,6 +335,33 @@ fn a_merge_answers_only_for_what_it_changes_itself() -> TestResult {
 }
 
 #[test]
+fn an_approval_rule_can_let_comments_through_but_never_logic() -> TestResult {
+    let (world, ana, ben) = shared()?;
+    let land = |who: &Person, change: ObjectId| {
+        world.call(who, "change.land", at(json!({ "branch": "main", "changes": [change] })))
+    };
+    let file = |parent: Option<ObjectId>, who: &Person, text: &str| {
+        world.change(who, "ana", "app", parent, &[("core/a.rs", Some(text))])
+    };
+    let base = file(None, &ana, "// adds\nfn add() {}\n")?;
+    land(&ana, base)?;
+    let set = |skip: bool| {
+        let rule = json!({ "path": "core", "approvers": ["ana"], "needed": 1, "skip_comment_only": skip });
+        world.call(&ana, "repo.set_policy", at(json!({ "policy": { "path_approvals": [rule] } })))
+    };
+    let comment = file(Some(base), &ben, "// adds two numbers\nfn add() {}\n")?;
+    set(false)?;
+    assert_eq!(kind_of(land(&ben, comment)), Some(ErrorKind::Forbidden));
+    set(true)?;
+    for logic in ["// adds\nfn take() {}\n", "// adds two numbers\nfn take() {}\n"] {
+        let change = file(Some(base), &ben, logic)?;
+        assert_eq!(kind_of(land(&ben, change)), Some(ErrorKind::Forbidden), "{logic}");
+    }
+    assert_eq!(land(&ben, comment)?["status"], "landed");
+    Ok(())
+}
+
+#[test]
 fn a_whole_branch_is_merged_into_another_on_the_server() -> TestResult {
     let (world, ana, ben) = shared()?;
     let land = |who: &Person, branch: &str, changes: &[ObjectId]| {

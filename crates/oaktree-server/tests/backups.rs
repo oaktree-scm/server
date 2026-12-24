@@ -52,7 +52,7 @@ async fn restored(
     let root = root_key(&config, false)?;
     let own = config.clone();
     let done = tokio::task::spawn_blocking(move || {
-        restore_backup(&own, vault.as_ref(), &root, until)
+        restore_backup(&own, vault.as_ref(), &root, None, until)
     });
     assert!(done.await??.records > 20);
     Server::open_in(dir, config).await
@@ -150,6 +150,41 @@ async fn a_cluster_is_restored_from_a_bucket() -> Any<()> {
         allow_http: true,
     };
     there_and_back(settings(None, Some(bucket)), true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_can_bring_a_new_root_key() -> Any<()> {
+    let dir = tempfile::tempdir()?;
+    let rules = settings(Some(&dir.path().join("backups")), None);
+    let server = Server::start().await?;
+    let ana = server.person("ana").await?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
+    let bench = Bench::default();
+    let one = bench.change("ana", &ana.key, None, &[("a.txt", Some(b"one\n"))], "One")?;
+    ana.land("ana", "app", one).await?;
+    back_up(&server, &rules).await?;
+    let old = root_key(&server.node.app.config, false)?;
+    let place = dir.path().join("again");
+    let config = Config {
+        data_dir: place.clone(),
+        listen: vec![free_address()?],
+        ..server.node.app.config.clone()
+    };
+    let new = root_key(&config, true)?;
+    assert_ne!(new.to_hex(), old.to_hex());
+    let (vault, own) = (open_vault(&rules).await?, config.clone());
+    tokio::task::spawn_blocking(move || {
+        restore_backup(&own, vault.as_ref(), &old, Some(&new), None)
+    })
+    .await??;
+    let again = Server::open_in(dir, config.clone()).await?;
+    check(&again, &ana, &[("a.txt", true)], 0).await?;
+    let (dir, config) = again.stop().await;
+    let old_key = server.node.app.config.data_dir.join("root.key");
+    std::fs::copy(old_key, place.join("root.key"))?;
+    assert!(Server::open_in(dir, config).await.is_err(), "the old key still opens it");
+    server.stop().await;
+    Ok(())
 }
 
 #[test]

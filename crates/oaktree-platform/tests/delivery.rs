@@ -271,6 +271,8 @@ fn previews_live_side_by_side_and_expire() -> TestResult {
     let shown = world.call(ana, "deployment.list", live.clone())?;
     assert_eq!(shown["items"].as_array().map(Vec::len), Some(2));
     assert_eq!(world.service.remove_expired_previews(world.now())?, 0);
+    shop.world.restart()?;
+    let Shop { world, .. } = &shop;
     world.advance(4000);
     assert_eq!(world.service.remove_expired_previews(world.now())?, 2);
     shop.world.renew(&mut shop.ana)?;

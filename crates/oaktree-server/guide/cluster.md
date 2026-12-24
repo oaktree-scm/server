@@ -48,8 +48,12 @@ Fewer than half of its copies can be reached. Nothing is lost, but the repositor
 3. If a server is gone for good and the others still answer, remove it with `--lost`.
 4. If most copies are gone for good, restore the last backup into a new cluster.
 
+## Clocks
+
+Keep the clocks of all servers in step, with chrony or systemd-timesyncd. A change that touches several shards is finished by another server when it has been waiting for three seconds, counted from the time the first server wrote on it. If one clock is seconds ahead or behind, such changes are given up early, or a change left behind by a crash holds its records longer. Nothing is lost or half done, but work is retried or waits.
+
 ## Known limits
 
 - A change that was already on its way when a shared record changed (a member removed, a token revoked) can still finish just after it.
-- A signed request proof is good for a minute, and only the server that saw it remembers it. Someone who could read a request inside its encrypted connection could repeat it at another server during that time.
+- A signed request proof is good for a minute, or up to two if the clock of the client is ahead, and only the server that saw it remembers it. Someone who could read a request inside its encrypted connection could repeat it at another server during that time.
 - The number of shards is fixed when the cluster is founded. Servers can be added and removed; shards cannot be split.

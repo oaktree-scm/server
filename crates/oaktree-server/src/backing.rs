@@ -21,6 +21,7 @@ const STORAGE: &str = "sys.storage";
 const CONTENTS: &str = "contents";
 const ON_DISK: &str = "disk";
 const SENT_AT_ONCE: usize = 256;
+const ROOM_FOR_OBJECTS: u64 = 8 << 20;
 
 pub struct Backing {
     pub service: Arc<PlatformService>,
@@ -48,12 +49,13 @@ fn root_key_path(config: &Config) -> PathBuf {
     config.root_key_file.clone().unwrap_or_else(|| config.data_dir.join("root.key"))
 }
 
+pub fn read_root_key(path: &Path) -> Result<RootKey, ServerError> {
+    Ok(RootKey::from_hex(&file(path, fs::read_to_string(path))?)?)
+}
+
 fn known_root_key(config: &Config) -> Result<Option<RootKey>, ServerError> {
     let path = root_key_path(config);
-    if !path.exists() {
-        return Ok(None);
-    }
-    Ok(Some(RootKey::from_hex(&file(&path, fs::read_to_string(&path))?)?))
+    path.exists().then(|| read_root_key(&path)).transpose()
 }
 
 pub fn root_key(config: &Config, is_new: bool) -> Result<RootKey, ServerError> {
@@ -62,6 +64,9 @@ pub fn root_key(config: &Config, is_new: bool) -> Result<RootKey, ServerError> {
         Some(key) => Ok(key),
         None if is_new => {
             let key = RootKey::generate()?;
+            if let Some(dir) = path.parent() {
+                file(dir, fs::create_dir_all(dir))?;
+            }
             write_private(&path, key.to_hex().as_bytes())?;
             Ok(key)
         }
@@ -75,7 +80,11 @@ pub fn root_key(config: &Config, is_new: bool) -> Result<RootKey, ServerError> {
 
 pub fn open_objects(config: &Config) -> Result<SegmentCas, ServerError> {
     file(&config.data_dir, fs::create_dir_all(&config.data_dir))?;
-    Ok(SegmentCas::open(config.data_dir.join("objects"), SegmentCasConfig::default())?)
+    let sizes = SegmentCasConfig {
+        room_bytes: ROOM_FOR_OBJECTS,
+        ..SegmentCasConfig::default()
+    };
+    Ok(SegmentCas::open(config.data_dir.join("objects"), sizes)?)
 }
 
 fn cluster_config(settings: &Clustered, dir: PathBuf) -> Result<ClusterConfig, ServerError> {

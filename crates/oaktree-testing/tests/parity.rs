@@ -1,7 +1,7 @@
 use oaktree_testing::Any;
 use serde::Deserialize;
 use std::fs;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -122,34 +122,83 @@ fn every_audit_finding_has_a_test() -> Any<()> {
     check("audit.json")
 }
 
+fn without_imports(text: &str) -> String {
+    let mut out = String::new();
+    let mut is_import = false;
+    for line in text.lines() {
+        let start = line.trim_start();
+        let start = start.strip_prefix("pub ").or(start.strip_prefix("pub(crate) ")).unwrap_or(start);
+        is_import |= start.starts_with("use ");
+        if !is_import {
+            out.push_str(line);
+            out.push('\n');
+        }
+        is_import &= !line.trim_end().ends_with(';');
+    }
+    out
+}
+
+fn is_word(letter: char) -> bool {
+    letter.is_alphanumeric() || letter == '_'
+}
+
+fn is_called(before: &str, name: &str, after: &str) -> bool {
+    let is_defined = before.trim_end().ends_with("fn");
+    let is_named_fully = before.ends_with("::") || after.starts_with("::<");
+    let is_passed_on = !before.ends_with('.')
+        && (after.starts_with(')') || after.starts_with(',') || after.starts_with(';'));
+    let is_a_word_in_text = before.rsplit('\n').next().is_some_and(|line| {
+        line.matches('"').count() % 2 == 1 && !line.contains('{')
+    });
+    let is_kept_in_a_value = name.len() < 4 && is_passed_on;
+    !is_defined
+        && !is_a_word_in_text
+        && !is_kept_in_a_value
+        && (after.starts_with('(') || is_named_fully || is_passed_on)
+}
+
 #[test]
 fn nothing_public_is_used_by_tests_alone() -> Any<()> {
     let mut sources = Vec::new();
     shipped(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."), &mut sources)?;
-    let kinds = ["const", "async", "fn", "struct", "enum", "trait", "static", "type"];
-    let mut defined: HashMap<&str, (usize, &Path)> = HashMap::new();
+    for source in &mut sources {
+        source.text = without_imports(&source.text);
+    }
+    let mut functions: BTreeMap<&str, &Path> = BTreeMap::new();
+    let mut others: BTreeMap<&str, &Path> = BTreeMap::new();
+    let mut called: HashSet<&str> = HashSet::new();
     let mut seen: HashMap<&str, usize> = HashMap::new();
     for source in &sources {
-        let between = |letter: char| !letter.is_alphanumeric() && letter != '_';
-        let words: Vec<&str> =
-            source.text.split(between).filter(|word| !word.is_empty()).collect();
-        for (at, word) in words.iter().enumerate() {
+        let mut at = 0;
+        let mut before_name = ["", "", ""];
+        while let Some(start) = source.text[at..].find(is_word).map(|found| at + found) {
+            let rest = &source.text[start..];
+            let end = start + rest.find(|letter| !is_word(letter)).unwrap_or(rest.len());
+            let word = &source.text[start..end];
             *seen.entry(word).or_default() += 1;
-            let after = &words[at + 1..];
-            let skipped = after.iter().take_while(|word| kinds.contains(word)).count();
-            if *word == "pub" && skipped > 0 {
-                let name = after.get(skipped).ok_or("no name")?;
-                defined.entry(name).or_insert((0, &source.path)).0 += 1;
+            if is_called(&source.text[..start], word, &source.text[end..]) {
+                called.insert(word);
             }
+            match before_name {
+                [_, "pub", "fn"] | ["pub", "async" | "const", "fn"] => {
+                    functions.insert(word, &source.path);
+                }
+                [_, "pub", "const" | "struct" | "enum" | "trait" | "static" | "type"]
+                    if word != "fn" =>
+                {
+                    others.insert(word, &source.path);
+                }
+                _ => {}
+            }
+            before_name = [before_name[1], before_name[2], word];
+            at = end;
         }
     }
-    assert!(defined.len() > 500, "only {} public names were found", defined.len());
-    let mut unused: Vec<String> = defined
-        .iter()
-        .filter(|(name, (times, _))| seen.get(*name).is_none_or(|seen| seen <= times))
-        .map(|(name, (_, path))| format!("{name} in {}", path.display()))
-        .collect();
-    unused.sort();
-    assert!(unused.is_empty(), "{unused:#?}");
+    assert!(functions.len() > 300 && others.len() > 200, "too few public names were found");
+    let uncalled = functions.iter().filter(|(name, _)| !called.contains(*name));
+    let unused = others.iter().filter(|(name, _)| seen.get(*name).is_none_or(|seen| *seen < 2));
+    let left: Vec<String> =
+        uncalled.chain(unused).map(|(name, path)| format!("{name} in {}", path.display())).collect();
+    assert!(left.is_empty(), "{left:#?}");
     Ok(())
 }

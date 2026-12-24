@@ -226,3 +226,38 @@ fn renamed_repositories_forward_and_deleted_ones_can_come_back() -> TestResult {
     assert_eq!(kind_of(late), Some(ErrorKind::NotFound));
     Ok(())
 }
+
+#[test]
+fn organizations_are_renamed_hand_over_repositories_and_come_back() -> TestResult {
+    let world = World::new()?;
+    let (olga, ana, ben) = (world.admin("olga")?, world.person("ana")?, world.person("ben")?);
+    let made = world.call(&ana, "org.create", json!({ "slug": "acme" }))?;
+    world.call(&ana, "repo.create", json!({ "org": "acme", "name": "app" }))?;
+    world.call(&ana, "org.update", json!({ "org": "acme", "rename": "apex" }))?;
+    let renamed = world.call(&ana, "org.get", json!({ "org": "apex" }))?;
+    assert_eq!((&renamed["id"], &renamed["slug"]), (&made["id"], &json!("apex")));
+
+    let change = world.change(&ana, "apex", "app", None, &[("a.txt", Some("kept\n"))])?;
+    let app = |org: &str| json!({ "org": org, "repo": "app" });
+    let land = json!({ "org": "apex", "repo": "app", "branch": "main", "changes": [change] });
+    world.call(&ana, "change.land", land)?;
+    world.call(&ben, "org.create", json!({ "slug": "bolt" }))?;
+    let to = |org: &str| json!({ "org": "apex", "repo": "app", "to_org": org });
+    assert!(world.call(&ana, "repo.transfer", to("bolt")).is_err());
+    world.call(&ana, "repo.transfer", to("ana"))?;
+    for org in ["ana", "apex"] {
+        let mut file = app(org);
+        file["revision"] = json!("main");
+        file["path"] = json!("a.txt");
+        assert_eq!(world.call(&ana, "file.read", file)?["text"], "kept\n", "{org}");
+    }
+
+    world.call(&ana, "org.delete", json!({ "org": "apex", "confirm": "apex" }))?;
+    let gone = |who| kind_of(world.call(who, "org.get", json!({ "org": "apex" })));
+    assert_eq!(gone(&ana), Some(ErrorKind::NotFound));
+    world.call(&olga, "org.administer", json!({ "org": "apex", "resume": true }))?;
+    let again = json!({ "org": "apex", "account": "ana", "reason": "It was deleted by mistake" });
+    world.call(&olga, "org.recover", again)?;
+    assert_eq!(world.call(&ana, "org.get", json!({ "org": "apex" }))?["id"], made["id"]);
+    Ok(())
+}

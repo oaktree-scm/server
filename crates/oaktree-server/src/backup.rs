@@ -2,13 +2,14 @@ use crate::bucket::Bucket;
 use crate::config::{Backups, Config};
 use crate::{ServerError, now_ns};
 use chrono::{DateTime, Utc};
+use oaktree_auth::{AuthError, change_root_key};
 use oaktree_cluster::command::{decode, encode};
 use oaktree_crypto::{HashDomain, ObjectId, RootKey, constant_time_eq, fill_random, hash_domain};
 use oaktree_platform::PlatformService;
 use oaktree_platform::leftovers::{Worth, worth_saving};
 use oaktree_storage::{
     Copies, MvccCatalog, ObjectKind, ObjectSource, RawCasWireFrame, RecordPage, RedbStore, SegmentCas,
-    SegmentCasConfig, StorageError, write_file_atomic,
+    SegmentCasConfig, StorageError, Transaction, write_file_atomic,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -500,6 +501,7 @@ pub fn restore_backup(
     config: &Config,
     vault: &dyn Vault,
     root: &RootKey,
+    new_root: Option<&RootKey>,
     until: Option<DateTime<Utc>>,
 ) -> Result<Restored, ServerError> {
     let catalog = config.data_dir.join("catalog.redb");
@@ -547,6 +549,11 @@ pub fn restore_backup(
             records += page.len() as u64;
             Ok(store.load(&page)?)
         })?;
+    }
+    let store = MvccCatalog::with_store(Arc::new(store));
+    if let Some(new_root) = new_root {
+        let change = |tx: &mut Transaction| change_root_key(tx, root, new_root);
+        store.transact(change).map_err(|error: AuthError| ServerError::Config(error.to_string()))?;
     }
     drop(store);
     std::fs::rename(&unfinished, &catalog).map_err(StorageError::from)?;

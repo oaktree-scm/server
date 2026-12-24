@@ -176,7 +176,7 @@ fn every_chore_runs_on_an_empty_server() -> TestResult {
 
 #[test]
 fn an_experiment_ranks_attempts_and_lands_the_winner() -> TestResult {
-    let (world, ana) = started("ana")?;
+    let (mut world, ana) = started("ana")?;
     world.call(&ana, "repo.create", json!({ "org": "acme", "name": "app" }))?;
     let base = landed(&world, &ana, None, "slow\n")?;
     let start = at(json!({
@@ -203,6 +203,7 @@ fn an_experiment_ranks_attempts_and_lands_the_winner() -> TestResult {
     assert_eq!(state["experiment"]["leaders"].as_array().map(Vec::len), Some(1));
     assert_eq!(state["experiment"]["leaders"][0]["attempt"], 3);
     assert_eq!(state["dead_ends"][0]["failure"], "Out of memory");
+    world.restart()?;
     let again = at(json!({
         "number": number, "attempts": [{ "idea": "bigger table", "failure": "out of memory" }],
     }));

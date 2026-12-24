@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand};
 use oaktree_server::config::{Tls, read_settings};
 use oaktree_cluster::Operator;
-use oaktree_server::backing::{cluster_operator, found_cluster, move_to_bucket, open_objects, root_key};
+use oaktree_server::backing::{cluster_operator, found_cluster, move_to_bucket, open_objects, read_root_key, root_key};
 use oaktree_server::backup::{Vault, open_vault, read_point, restore_backup};
 use oaktree_server::{alerts, guide};
 use oaktree_server::{CacheConfig, CacheNode, Config, Node, ServerError};
@@ -46,6 +46,12 @@ enum Command {
 struct RestoreOptions {
     #[arg(long, value_name = "TIME", help = "Use the last backup from this moment or before, such as 2026-12-24T10:00:00Z")]
     at: Option<DateTime<Utc>>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "The root key the backup was made with, if this server is to have another one; a new one is made if there is none"
+    )]
+    old_root_key: Option<PathBuf>,
     #[command(flatten)]
     settings: Overrides,
 }
@@ -306,9 +312,15 @@ async fn list_backups(settings: Overrides) -> Result<bool, ServerError> {
 async fn restore(options: RestoreOptions) -> Result<bool, ServerError> {
     start_logs(options.settings.json_logs);
     let config = options.settings.resolve()?;
-    let (vault, root) = (backups_of(&config).await?, root_key(&config, false)?);
-    let restored =
-        in_background(move || restore_backup(&config, vault.as_ref(), &root, options.at)).await?;
+    let vault = backups_of(&config).await?;
+    let (root, new_root) = match &options.old_root_key {
+        Some(path) => (read_root_key(path)?, Some(root_key(&config, true)?)),
+        None => (root_key(&config, false)?, None),
+    };
+    let restored = in_background(move || {
+        restore_backup(&config, vault.as_ref(), &root, new_root.as_ref(), options.at)
+    })
+    .await?;
     println!(
         "restored {} records and {} objects from backup {}",
         restored.records, restored.objects, restored.name

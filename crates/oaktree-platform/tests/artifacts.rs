@@ -65,6 +65,24 @@ fn a_release_is_signed_locked_and_shows_who_built_it() -> TestResult {
     assert_eq!(kind_of(world.call(&ana, "release.add_asset", taken)), Some(ErrorKind::NotFound));
     assert!(world.call(&eve, "release.publish", tag.clone()).is_err());
 
+    let held: Vec<(String, Value)> =
+        world.service.catalog().look(|tx| tx.list("repo.releases", "", None, 10))?;
+    let (place, draft) = held.into_iter().next().ok_or("no draft")?;
+    let keep = |release: &Value| {
+        world.service.catalog().transact(|tx| tx.put("repo.releases", &place, release))
+    };
+    for (field, value) in [
+        ("/assets/app-linux/provenance/statement/subject/0/name", json!("other")),
+        ("/assets/app-linux/digests/sha256", json!(sha256_hex(b"swapped"))),
+    ] {
+        let mut forged = draft.clone();
+        *forged.pointer_mut(field).ok_or(field)? = value;
+        keep(&forged)?;
+        let refused = world.call(&ana, "release.publish", tag.clone());
+        assert_eq!(kind_of(refused), Some(ErrorKind::Conflict), "{field}");
+    }
+    keep(&draft)?;
+
     let published = world.call(&ana, "release.publish", tag.clone())?;
     let release: Release = serde_json::from_value(published)?;
     let signed = release.published.ok_or("not signed")?;

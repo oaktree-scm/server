@@ -28,6 +28,7 @@ pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 pub struct World {
     pub service: Arc<PlatformService>,
     clock: AtomicI64,
+    root: Arc<RootKey>,
     _sharded: Option<Sharded>,
     _dir: tempfile::TempDir,
 }
@@ -78,13 +79,24 @@ impl World {
             None => MvccCatalog::open(dir.path().join("catalog.redb"))?,
         });
         let engine = Arc::new(DerivationEngine::new(cas, catalog));
-        let service = PlatformService::new(engine, Arc::new(RootKey::generate()?), settings, FIRST_MOMENT)?;
+        let root = Arc::new(RootKey::generate()?);
+        let service = PlatformService::new(engine, Arc::clone(&root), settings, FIRST_MOMENT)?;
         Ok(Self {
             service: Arc::new(service.with_egress(egress)),
             clock: AtomicI64::new(FIRST_MOMENT),
+            root,
             _sharded: sharded,
             _dir: dir,
         })
+    }
+
+    pub fn restart(&mut self) -> TestResult {
+        let (engine, settings) = (self.service.engine(), self.service.settings().clone());
+        let (cas, catalog) = (Arc::clone(engine.cas()), Arc::clone(engine.catalog()));
+        let engine = Arc::new(DerivationEngine::new(cas, catalog));
+        let service = PlatformService::new(engine, Arc::clone(&self.root), settings, self.now())?;
+        self.service = Arc::new(service);
+        Ok(())
     }
 
     pub fn now(&self) -> i64 {

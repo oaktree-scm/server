@@ -2,6 +2,7 @@ mod support;
 
 use oaktree_auth::RepoName;
 use oaktree_platform::egress::{Egress, Inbound, Outbound};
+use oaktree_platform::maintenance::CHORES;
 use oaktree_platform::{ErrorKind, Settings};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -60,6 +61,18 @@ fn a_secret_is_sent_only_where_it_may_go_and_never_shown() -> TestResult {
         let refused = kind_of(world.call(&ana, "secret.call", call(elsewhere)));
         assert!(matches!(refused, Some(ErrorKind::Forbidden | ErrorKind::Invalid)), "{elsewhere}");
     }
+    let olga = world.admin("olga")?;
+    world.call(&olga, "keys.rotate", json!({ "distrust_older": true }))?;
+    assert!(world.service.refresh_keys()?);
+    let rewrap = CHORES.iter().find(|one| one.name == "rewrap secrets").ok_or("no such chore")?;
+    assert_eq!((rewrap.work)(&world.service, world.now())?, 1);
+    assert_eq!((rewrap.work)(&world.service, world.now())?, 0);
+    let ana = world.sign_in("ana", ana.key)?;
+    world.call(&ana, "secret.call", call("https://api.example.com/v1"))?;
+    let sent = std::mem::take(&mut *echo.0.lock().map_err(|_| "poisoned")?);
+    assert!(sent.len() == 1 && sent[0].headers.contains(&held), "the secret outlives the keys");
+    let bob = world.sign_in("bob", bob.key)?;
+
     let set = app(json!({ "account": "bob", "role": "triage" }));
     world.call(&ana, "collaborator.set", set)?;
     let refused = world.call(&bob, "secret.call", call("https://api.example.com/v1"));

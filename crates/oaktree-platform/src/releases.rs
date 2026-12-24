@@ -621,6 +621,11 @@ impl Run for PublishRelease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Release, PlatformError> {
         let repo = cx.permit.target();
         let mut release = draft(cx.tx, &repo.id, &self.tag)?;
+        for (name, asset) in &release.assets {
+            if let Some(proof) = &asset.provenance {
+                cx.service.check_statement(proof, name, &asset.digests)?;
+            }
+        }
         let tag_ref = format!("tags/{}", self.tag);
         match cx.tx.ref_target(&repo.id, &tag_ref)? {
             Some(target) if target == release.change => {}

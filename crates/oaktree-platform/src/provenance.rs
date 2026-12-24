@@ -51,6 +51,28 @@ pub fn builder_of(
 }
 
 impl PlatformService {
+    pub fn check_statement(
+        &self,
+        proof: &SignedStatement,
+        name: &str,
+        digests: &ContentDigests,
+    ) -> Result<(), PlatformError> {
+        let bad = |why: &str| {
+            PlatformError::Conflict(format!(
+                "the proof of who built '{name}' {why}; remove the file and add it again"
+            ))
+        };
+        let bytes = serde_json::to_vec(&proof.statement)?;
+        self.keys()
+            .verify(BUILD_STATEMENT, &bytes, &proof.signature)
+            .map_err(|_| bad("has no signature this server trusts"))?;
+        if proof.statement["subject"] == json!([{ "name": name, "digest": digests }]) {
+            Ok(())
+        } else {
+            Err(bad("is about another file"))
+        }
+    }
+
     pub fn digests_of(&self, blob: &ObjectId) -> Result<(ContentDigests, u64), PlatformError> {
         let mut hasher = ContentHasher::default();
         let size = self.cas().read_blob(blob, &mut |part| hasher.update(part))?;
