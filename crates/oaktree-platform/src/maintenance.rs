@@ -39,6 +39,7 @@ pub struct Chore {
     pub name: &'static str,
     pub pace: Pace,
     pub who: Who,
+    pub at_once: usize,
     pub work: fn(&PlatformService, i64) -> Result<usize, PlatformError>,
 }
 
@@ -51,6 +52,7 @@ const fn once(
         name,
         pace,
         who: Who::OneNode,
+        at_once: 1,
         work,
     }
 }
@@ -69,7 +71,10 @@ const fn everywhere(
 pub const CHORES: [Chore; 20] = [
     everywhere("get landings ready", Pace::EverySecond, PlatformService::get_landings_ready),
     once("collect webhook news", Pace::EverySecond, PlatformService::collect_webhook_news),
-    once("send webhooks", Pace::EverySecond, PlatformService::send_due_webhooks),
+    Chore {
+        at_once: 8,
+        ..once("send webhooks", Pace::EverySecond, PlatformService::send_due_webhooks)
+    },
     once("reclaim lost jobs", Pace::EverySecond, PlatformService::reclaim_lost_jobs),
     once("work on branches", Pace::EverySecond, PlatformService::work_on_branches),
     everywhere("record refusals", Pace::EverySecond, |service, now_ns| {

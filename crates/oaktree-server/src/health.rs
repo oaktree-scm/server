@@ -133,6 +133,11 @@ fn of_shared_work(app: &App) -> Vec<Measure> {
             "When this server last finished a backup",
             seconds(backed_up_at),
         ),
+        gauge(
+            "oak_backup_missing_objects",
+            "Objects that could not be read for the last backup",
+            app.backup_misses.load(Ordering::Relaxed) as f64,
+        ),
     ];
     if !app.does_shared_work() {
         return all;

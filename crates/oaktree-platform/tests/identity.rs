@@ -123,6 +123,7 @@ fn begin(world: &World) -> Any<Attempt> {
 fn person_claims(world: &World, nonce: &str, sub: &str, email: &str) -> Value {
     json!({
         "iss": ISSUER, "aud": "oak", "sub": sub, "email": email, "nonce": nonce,
+        "email_verified": true,
         "name": "Bo Li", "exp": world.now() / 1_000_000_000 + 300,
     })
 }
@@ -179,6 +180,13 @@ fn company_sign_in_refuses_strangers_and_replays() -> TestResult {
     assert!(world.call_public("sso.finish", input.clone()).is_err());
     provider.answers(person_claims(&world, &attempt.nonce, "1", "x@elsewhere.com"))?;
     assert!(world.call_public("sso.finish", input.clone()).is_err());
+    let mut unverified = person_claims(&world, &attempt.nonce, "1", "x@example.com");
+    for said in [json!(false), Value::Null, json!("false")] {
+        unverified["email_verified"] = said;
+        provider.answers(unverified.clone())?;
+        let refused = world.call_public("sso.finish", input.clone());
+        assert!(refused.is_err_and(|error| error.to_string().contains("verified your email")));
+    }
     let mut other_audience = person_claims(&world, &attempt.nonce, "1", "x@example.com");
     other_audience["aud"] = json!("somebody-else");
     provider.answers(other_audience)?;
@@ -288,6 +296,18 @@ fn an_account_and_its_organizations_can_be_deleted() -> TestResult {
     world.call(&ana, "repo.create", json!({ "org": "acme", "name": "app" }))?;
     world.call(&ana, "repo.create", json!({ "org": "ana", "name": "own" }))?;
 
+    let key = HybridKeypair::generate()?.public_key();
+    let app = json!({
+        "org": "acme", "display_name": "Helper", "public_keys": [key], "permissions": ["repo.read"],
+    });
+    world.call(&ana, "app.set", app)?;
+    let apps = || -> Any<usize> {
+        let held: Vec<(String, Value)> =
+            world.service.catalog().look(|tx| tx.list("sys.apps", "", None, 10))?;
+        Ok(held.len())
+    };
+    assert_eq!(apps()?, 1);
+
     let kept = world.call(&ana, "account.export", json!({}))?;
     assert_eq!(kept["account"]["id"], json!("ana"));
     assert_eq!(kept["organizations"].as_array().map(Vec::len), Some(2));
@@ -318,6 +338,7 @@ fn an_account_and_its_organizations_can_be_deleted() -> TestResult {
     assert_eq!(world.service.erase_closed_orgs(world.now())?, 0);
     assert_eq!(world.service.purge_deleted_repos(world.now())?, 2);
     assert_eq!(world.service.erase_closed_orgs(world.now())?, 2);
+    assert_eq!(apps()?, 0);
     let mut bob = bob;
     world.renew(&mut bob)?;
     world.call(&bob, "org.create", json!({ "slug": "acme" }))?;
@@ -367,5 +388,24 @@ fn an_operator_can_suspend_an_organization_and_limit_what_it_keeps() -> TestResu
     }
     world.call(&olga, "org.administer", rule(json!({ "resume": true })))?;
     world.call(&ana, "repo.get", read)?;
+    Ok(())
+}
+
+#[test]
+fn a_key_that_ends_cannot_add_one_that_lasts() -> TestResult {
+    let world = World::new()?;
+    let ana = world.person("ana")?;
+    let add = |who: &Person, ttl: Option<u64>| -> Any<(HybridKeypair, i64)> {
+        let key = HybridKeypair::generate()?;
+        let input = json!({ "public_key": key.public_key(), "label": "k", "ttl_seconds": ttl });
+        let view = world.call(who, "key.add", input)?;
+        Ok((key, view["expires_at_ns"].as_i64().unwrap_or(i64::MAX)))
+    };
+    let (short, ends) = add(&ana, Some(3600))?;
+    let guest = world.sign_in("ana", short)?;
+    assert_eq!(add(&guest, None)?.1, ends);
+    assert_eq!(add(&guest, Some(999_999))?.1, ends);
+    assert!(add(&guest, Some(60))?.1 < ends);
+    assert_eq!(add(&ana, None)?.1, i64::MAX);
     Ok(())
 }

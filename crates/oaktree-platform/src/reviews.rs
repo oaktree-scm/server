@@ -110,6 +110,7 @@ pub struct Verdict {
     pub is_person: bool,
     pub kind: VerdictKind,
     pub head: ObjectId,
+    pub branch: String,
     pub note: String,
     pub signature: Option<HybridSignature>,
     pub given_at_ns: i64,
@@ -241,12 +242,15 @@ pub fn review_of_change(
 pub fn verdict_signing_bytes(
     repo_id: &str,
     number: u64,
+    branch: &str,
     head: &ObjectId,
     kind: VerdictKind,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(96);
-    out.extend_from_slice(repo_id.as_bytes());
-    out.push(0);
+    for text in [repo_id, branch] {
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+    }
     out.extend_from_slice(&number.to_le_bytes());
     out.extend_from_slice(head.as_bytes());
     out.push(match kind {
@@ -785,7 +789,13 @@ impl Run for GiveVerdict {
         }
         match &self.signature {
             Some(signature) => {
-                let bytes = verdict_signing_bytes(&repo_id, self.number, &self.head, self.verdict);
+                let bytes = verdict_signing_bytes(
+                    &repo_id,
+                    self.number,
+                    &review.branch,
+                    &self.head,
+                    self.verdict,
+                );
                 let actor = cx.actor().to_string();
                 let key = cx.service.auth().signing_key_of(
                     cx.tx,
@@ -809,6 +819,7 @@ impl Run for GiveVerdict {
             is_person: cx.permit.is_person(),
             kind: self.verdict,
             head: self.head,
+            branch: review.branch.clone(),
             note: self.note.clone(),
             signature: self.signature.clone(),
             given_at_ns: cx.now_ns,

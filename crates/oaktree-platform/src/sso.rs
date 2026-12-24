@@ -37,6 +37,8 @@ pub struct Connection {
     pub session_seconds: Ttl,
     #[schemars(description = "Email domains that may sign in; any if empty")]
     pub domains: Vec<String>,
+    #[schemars(description = "Accept addresses the provider doesn't say it verified")]
+    pub trust_email: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +95,9 @@ operation! {
         session_seconds: Ttl,
         #[serde(default)]
         domains: Vec<String>,
+        #[serde(default)]
+        #[schemars(description = "Accept addresses the provider doesn't say it verified")]
+        trust_email: bool,
     }
     org AdminOrg => Connection, Secret
 }
@@ -120,6 +125,7 @@ impl Run for SetSso {
             role: self.role,
             session_seconds: self.session_seconds.min(LONGEST_SESSION),
             domains: self.domains.iter().map(|d| d.to_ascii_lowercase()).collect(),
+            trust_email: self.trust_email,
         };
         if let Some(secret) = &self.client_secret {
             store_own_secret(cx.service, cx.tx, &org_id, CLIENT_SECRET, secret, cx.now_ns)?;
@@ -312,9 +318,19 @@ fn account_for(
     let text = |name: &str| claims.get(name).and_then(Value::as_str).unwrap_or_default();
     let email = text("email").to_ascii_lowercase();
     if !connection.domains.is_empty() {
-        let verified = claims.get("email_verified") != Some(&Value::Bool(false));
+        let verified = match claims.get("email_verified") {
+            Some(Value::Bool(verified)) => *verified,
+            Some(Value::String(verified)) => verified == "true",
+            _ => connection.trust_email,
+        };
+        if !verified {
+            return Err(PlatformError::Blocked(
+                "your identity provider does not say that it verified your email address"
+                    .to_string(),
+            ));
+        }
         let domain = email.rsplit_once('@').map(|(_, domain)| domain);
-        if !verified || !domain.is_some_and(|d| connection.domains.iter().any(|held| held == d)) {
+        if !domain.is_some_and(|d| connection.domains.iter().any(|held| held == d)) {
             return Err(PlatformError::Blocked(
                 "your email address is not in a domain this organization accepts".to_string(),
             ));

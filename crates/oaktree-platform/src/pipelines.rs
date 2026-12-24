@@ -11,7 +11,7 @@ use crate::runners::{JobReport, end_lease, inputs_of, why_waiting};
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{AuthEngine, Permissions};
 use oaktree_core::RepoPath;
-use oaktree_crypto::{HybridSignature, ObjectId};
+use oaktree_crypto::{HashDomain, HybridSignature, ObjectId, hash_domain};
 use oaktree_derive::{TreeManifestEngine, TreeStager};
 use oaktree_storage::{SegmentCas, Transaction};
 use schemars::JsonSchema;
@@ -117,6 +117,17 @@ pub struct QueuedJob {
     pub cpus: u16,
     pub memory_mb: u32,
     pub labels: BTreeSet<String>,
+}
+
+impl QueuedJob {
+    pub fn place(&self, org_id: &str, now_ns: i64) -> Result<String, PlatformError> {
+        let needs = serde_json::to_vec(&(self.trusted, self.cpus, self.memory_mb, &self.labels))?;
+        let needs = hash_domain(HashDomain::Token, &needs).short_hex();
+        Ok(format!(
+            "{org_id}/{needs}/{now_ns:020}-{}-{:012}-{}",
+            self.repo_id, self.run, self.job
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -466,10 +477,6 @@ impl Scheduler<'_> {
     }
 
     fn enqueue(&mut self, repo: &Repo, job: &mut Job, now_ns: i64) -> Result<(), PlatformError> {
-        let place = format!(
-            "{}/{now_ns:020}-{}-{:012}-{}",
-            repo.org_id, repo.id, job.run, job.name
-        );
         let entry = QueuedJob {
             repo_id: repo.id.clone(),
             run: job.run,
@@ -479,6 +486,7 @@ impl Scheduler<'_> {
             memory_mb: job.spec.memory_mb,
             labels: job.spec.labels.clone(),
         };
+        let place = entry.place(&repo.org_id, now_ns)?;
         self.tx.put(JOB_QUEUE, &place, &entry)?;
         job.queued_as = Some(place);
         job.state = CheckState::Waiting;

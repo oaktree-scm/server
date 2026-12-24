@@ -11,7 +11,7 @@ use oaktree_storage::{
     SegmentCasConfig, StorageError, write_file_atomic,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ const PAGE: usize = 1000;
 const LARGEST_PIECE: usize = 1 << 20;
 const PIECE_ENDS_IN: u8 = 0;
 const AT_ONCE: usize = 256;
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const NAME: &str = "%Y%m%dT%H%M%SZ";
 const DAY: i64 = 24 * 3600;
 const TURN_SPACE: &str = "sys.storage";
@@ -35,7 +35,7 @@ pub struct Point {
     pub taken_at: DateTime<Utc>,
     pub version: String,
     pub records: u64,
-    pub missing: u64,
+    pub missing: BTreeSet<ObjectId>,
     pub parts: Vec<Vec<ObjectId>>,
 }
 
@@ -45,12 +45,12 @@ struct Sealed {
     proof: ObjectId,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Saved {
     pub records: u64,
     pub new_pieces: usize,
     pub new_objects: usize,
-    pub missing: u64,
+    pub missing: BTreeSet<ObjectId>,
 }
 
 pub trait Vault: Send + Sync {
@@ -223,7 +223,13 @@ impl Turn {
         };
         self.catalog.transact(|tx| {
             let held = tx.get::<Taken>(TURN_SPACE, TURN)?;
-            if held.is_some_and(|held| held.owner != self.owner && held.until_ns > now) {
+            let is_ours = held.as_ref().is_some_and(|held| held.owner == self.owner);
+            if self.renewed.is_some() && !is_ours {
+                return Err(StorageError::StoreBusy(
+                    "this backup took so long that another node took over".to_string(),
+                ));
+            }
+            if !is_ours && held.is_some_and(|held| held.until_ns > now) {
                 return Err(StorageError::StoreBusy("another node is taking a backup".to_string()));
             }
             tx.put(TURN_SPACE, TURN, &taken)
@@ -234,13 +240,38 @@ impl Turn {
 
     pub fn give_up(self) -> Result<(), ServerError> {
         if self.renewed.is_some() {
-            self.catalog.transact(|tx| tx.delete(TURN_SPACE, TURN))?;
+            self.catalog.transact(|tx| {
+                let held = tx.get::<Taken>(TURN_SPACE, TURN)?;
+                if held.is_some_and(|held| held.owner == self.owner) {
+                    tx.delete(TURN_SPACE, TURN)?;
+                }
+                Ok::<_, StorageError>(())
+            })?;
         }
         Ok(())
     }
 }
 
+enum Doubts {
+    Everything,
+    These(BTreeSet<ObjectId>),
+}
+
+fn doubts(vault: &dyn Vault, root: &RootKey) -> Result<Doubts, StorageError> {
+    let Some(last) = vault.points()?.pop() else {
+        return Ok(Doubts::Everything);
+    };
+    Ok(match read_point(vault, root, &last) {
+        Ok(point) => Doubts::These(point.missing),
+        Err(error) => {
+            tracing::warn!(last, %error, "checking every object, as the last backup is unreadable");
+            Doubts::Everything
+        }
+    })
+}
+
 struct Saver<'a> {
+    doubts: Doubts,
     turn: &'a mut Turn,
     vault: &'a dyn Vault,
     cas: &'a SegmentCas,
@@ -248,8 +279,9 @@ struct Saver<'a> {
 }
 
 impl Saver<'_> {
-    fn copy(&mut self, ids: Vec<ObjectId>) -> Result<(), StorageError> {
+    fn copy(&mut self, ids: Vec<ObjectId>) -> Result<(), ServerError> {
         for part in self.vault.missing(ids)?.chunks(AT_ONCE) {
+            self.turn.hold()?;
             let mut frames = Vec::with_capacity(part.len());
             if let Err(error) = self.cas.bring(part) {
                 tracing::debug!(%error, "copying objects one by one");
@@ -259,7 +291,7 @@ impl Saver<'_> {
                     Ok(frame) => frames.push(frame),
                     Err(error) => {
                         tracing::error!(%id, %error, "an object can't be backed up");
-                        self.saved.missing += 1;
+                        self.saved.missing.insert(*id);
                     }
                 }
             }
@@ -273,14 +305,18 @@ impl Saver<'_> {
         self.turn.hold()?;
         let piece = RawCasWireFrame::packed(ObjectKind::Chunk, &encode(&records)?)?;
         self.saved.records += records.len() as u64;
-        if self.vault.missing(vec![piece.id])?.is_empty() {
-            return Ok(piece.id);
-        }
         let mut wanted = Vec::new();
         for (key, record) in &records {
             if let Worth::SavingWith(id) = worth_saving(key, &record.bytes)? {
                 wanted.push(id);
             }
+        }
+        if self.vault.missing(vec![piece.id])?.is_empty() {
+            if let Doubts::These(ids) = &self.doubts {
+                wanted.retain(|id| ids.contains(id));
+            }
+            self.copy(wanted)?;
+            return Ok(piece.id);
         }
         self.copy(wanted)?;
         self.vault.keep(std::slice::from_ref(&piece))?;
@@ -308,6 +344,7 @@ pub fn take_backup(
     let taken_at = DateTime::from_timestamp_nanos(now_ns());
     let view = service.catalog().consistent_snapshot()?;
     let mut saver = Saver {
+        doubts: doubts(vault, root)?,
         turn,
         vault,
         cas: service.cas(),
@@ -343,7 +380,7 @@ pub fn take_backup(
         taken_at,
         version: env!("CARGO_PKG_VERSION").to_string(),
         records: saved.records,
-        missing: saved.missing,
+        missing: saved.missing.clone(),
         parts: parts.into_iter().map(|part| part.pieces).collect(),
     };
     let point = serde_json::to_string(&point).map_err(StorageError::from)?;
@@ -456,6 +493,7 @@ pub struct Restored {
     pub name: String,
     pub records: u64,
     pub objects: usize,
+    pub missing: BTreeSet<ObjectId>,
 }
 
 pub fn restore_backup(
@@ -485,6 +523,7 @@ pub fn restore_backup(
     }
     let store = RedbStore::open(&unfinished)?;
     let (mut records, mut objects) = (0, 0);
+    let mut lost = BTreeSet::new();
     for pieces in &point.parts {
         each_piece(vault, pieces, |mut page| {
             page.retain(|(key, _)| !LEFT_BEHIND.iter().any(|space| {
@@ -498,9 +537,12 @@ pub fn restore_backup(
                     wanted.push(id);
                 }
             }
+            let absent: BTreeSet<ObjectId> = vault.missing(wanted.clone())?.into_iter().collect();
+            wanted.retain(|id| !absent.contains(id));
             for part in wanted.chunks(AT_ONCE) {
                 vault.fetch(part, &mut |frames| cas.put_raw_wire_batch_verified(frames))?;
             }
+            lost.extend(absent);
             objects += wanted.len();
             records += page.len() as u64;
             Ok(store.load(&page)?)
@@ -513,5 +555,6 @@ pub fn restore_backup(
         name,
         records,
         objects,
+        missing: lost,
     })
 }

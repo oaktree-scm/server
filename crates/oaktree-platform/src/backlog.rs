@@ -38,9 +38,9 @@ impl PlatformService {
         self.catalog().look(|tx| {
             Ok(Backlog {
                 jobs: line(tx, JOB_QUEUE, now_ns, |place| {
-                    place.split('/').nth(1)?.split('-').next()?.parse().ok()
+                    place.split('/').nth(2)?.split('-').next()?.parse().ok()
                 })?,
-                webhooks: line(tx, DUE, now_ns, |place| place.split('/').next()?.parse().ok())?,
+                webhooks: line(tx, DUE, now_ns, |place| place.split('/').nth(1)?.parse().ok())?,
             })
         })
     }

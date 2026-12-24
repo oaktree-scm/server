@@ -331,12 +331,16 @@ impl Run for AddKey {
         let mut account = unmanaged_account(cx.tx, cx.permit.subject())?;
         let held = &cx.permit.token().claims.limits;
         let wanted = self.limits.resolve(cx.tx, held.permissions)?;
+        let claims = &cx.permit.token().claims;
+        let used = account.keys.iter().find(|key| Some(key.public_key.key_id) == claims.bound_key_id);
+        let longest = used.map_or(Some(claims.expires_at_ns), |key| key.expires_at_ns);
+        let asked = self.ttl_seconds.map(|ttl| ttl.after(cx.now_ns));
         let key = AccountKey {
             public_key: self.public_key.clone(),
             label: self.label.clone(),
             limits: held.narrow(wanted)?,
             added_at_ns: cx.now_ns,
-            expires_at_ns: self.ttl_seconds.map(|ttl| ttl.after(cx.now_ns)),
+            expires_at_ns: asked.into_iter().chain(longest).min(),
             removed_at_ns: None,
         };
         let view = KeyView::from(&key);

@@ -100,6 +100,13 @@ pub const ALERTS: &[Alert] = &[
         "backups",
     ),
     urgent(
+        "OakBackupIncomplete",
+        "max(oak_backup_missing_objects) > 0",
+        60,
+        "The last backup lacks objects that could not be read",
+        "backups",
+    ),
+    urgent(
         "OakCertificateEnding",
         "oak_certificate_end_time_seconds - time() < 5 * 86400",
         60,

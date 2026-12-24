@@ -515,9 +515,10 @@ impl Run for CallWithSecret {
                 self.name
             )));
         }
-        if secret.info.environment.is_some() && !cx.permit.is_person() {
+        let is_limited = secret.info.environment.is_some() || !secret.info.branches.is_empty();
+        if is_limited && !cx.permit.is_person() {
             return Err(PlatformError::Blocked(format!(
-                "'{}' belongs to an environment, so only a person can use it here",
+                "'{}' is only for some branches or environments, so only a person can use it here",
                 self.name
             )));
         }

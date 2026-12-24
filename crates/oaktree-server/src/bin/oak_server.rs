@@ -292,7 +292,7 @@ async fn list_backups(settings: Overrides) -> Result<bool, ServerError> {
     in_background(move || {
         for name in vault.points()? {
             let point = read_point(vault.as_ref(), &root, &name)?;
-            let missing = match point.missing {
+            let missing = match point.missing.len() {
                 0 => String::new(),
                 count => format!(", {count} objects missing"),
             };
@@ -313,7 +313,17 @@ async fn restore(options: RestoreOptions) -> Result<bool, ServerError> {
         "restored {} records and {} objects from backup {}",
         restored.records, restored.objects, restored.name
     );
-    Ok(true)
+    for id in &restored.missing {
+        eprintln!("missing from the backup: {id}");
+    }
+    if !restored.missing.is_empty() {
+        eprintln!(
+            "{} objects could not be saved when this backup was made; files that use them can't be \
+             read until someone who has them uploads them again",
+            restored.missing.len()
+        );
+    }
+    Ok(restored.missing.is_empty())
 }
 
 async fn move_contents(settings: Overrides) -> Result<bool, ServerError> {

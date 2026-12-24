@@ -15,7 +15,11 @@ use serde_json::Value;
 const CLOSED: &str = "sys.closed_orgs";
 const KEEP_CLOSED: Ttl = Ttl::days(30);
 const PAGE: usize = 100;
-const OWNED_BY_ORG: [&str; 3] = ["sys.apps", "sys.installations", "sys.oidc_policies"];
+const OWNED_BY_ORG: [(&str, &str); 3] = [
+    ("sys.apps", "owner_org_id"),
+    ("sys.installations", "org_id"),
+    ("sys.oidc_policies", "org_id"),
+];
 
 fn check_name(said: &str, name: &str) -> Result<(), PlatformError> {
     if said == name {
@@ -286,9 +290,9 @@ impl PlatformService {
             if !repos.is_empty() {
                 continue;
             }
-            for space in OWNED_BY_ORG {
+            for (space, owner) in OWNED_BY_ORG {
                 self.catalog().sweep(space, |_, record: &Value| {
-                    record.get("org_id").and_then(Value::as_str) == Some(id)
+                    record.get(owner).and_then(Value::as_str) == Some(id)
                 })?;
             }
             self.erase_records("sys.", id)?;

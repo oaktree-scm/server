@@ -1,8 +1,8 @@
 use crate::objects::{admitted_with_prefix, require_admitted};
-use crate::operation::{Cx, Page, Run};
-use crate::repos::require_repo;
+use crate::operation::{Cx, Operation, Page, Run};
+use crate::repos::{Repo, require_repo};
 use crate::{PlatformError, operation};
-use oaktree_auth::Permissions;
+use oaktree_auth::{Permissions, RepoRef};
 use oaktree_core::validate_ref_name;
 use oaktree_crypto::ObjectId;
 use oaktree_storage::{LARGEST_PAGE, REFS, RefCasRequest, Transaction, parse_object_id};
@@ -156,6 +156,34 @@ operation! {
     repo WriteRepo => Option<RefInfo>
 }
 
+impl SetRef {
+    fn may_force(&self, cx: &Cx<'_, Self>) -> bool {
+        self.force && cx.permit.may(Permissions::ADMIN_REPO) && cx.permit.is_person()
+    }
+}
+
+fn is_on_protected<O>(
+    cx: &mut Cx<'_, O>,
+    repo: &Repo,
+    target: &ObjectId,
+) -> Result<bool, PlatformError>
+where
+    O: Operation<Scope = RepoRef>,
+{
+    let usual = format!("{BRANCHES}{}", repo.default_branch);
+    if let Some(tip) = cx.tx.ref_target(&repo.id, &usual)?
+        && cx.service.engine().is_ancestor(target, &tip)?
+    {
+        return Ok(true);
+    }
+    for (name, tip) in all_refs(cx.tx, &repo.id)? {
+        if repo.is_protected(&name) && cx.service.engine().is_ancestor(target, &tip)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Run for SetRef {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Option<RefInfo>, PlatformError> {
         let is_tag = self.name.starts_with(TAGS);
@@ -176,7 +204,7 @@ impl Run for SetRef {
         }
         let protected = repo.is_protected(&self.name) || is_tag;
         if protected && held.is_some() {
-            if !self.force || !cx.permit.may(Permissions::ADMIN_REPO) || !cx.permit.is_person() {
+            if !self.may_force(cx) {
                 return Err(PlatformError::Blocked(format!(
                     "'{}' is protected; an administrator can use 'force'",
                     self.name
@@ -190,6 +218,16 @@ impl Run for SetRef {
             Some(revision) => Some(resolve(cx.tx, &id, revision)?),
             None => None,
         };
+        if let (true, None, Some(target)) = (protected && !is_tag, held, target)
+            && !self.may_force(cx)
+            && !is_on_protected(cx, &repo, &target)?
+        {
+            return Err(PlatformError::Blocked(format!(
+                "'{}' is protected, so it has to start from a change that is on a protected \
+                 branch; land the change first, or an administrator can use 'force'",
+                self.name
+            )));
+        }
         let actor = cx.actor().to_string();
         cx.tx.move_ref(RefCasRequest {
             repo_ns: &id,

@@ -28,7 +28,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU64};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
@@ -44,6 +44,7 @@ pub struct App {
     pub service: Arc<PlatformService>,
     pub cluster: Option<Arc<Cluster>>,
     pub backed_up_at: AtomicI64,
+    pub backup_misses: AtomicU64,
     pub config: Config,
     pub metrics: Metrics,
     pub certificates: Arc<Certificates>,
@@ -93,6 +94,7 @@ impl App {
             service,
             cluster,
             backed_up_at: AtomicI64::new(0),
+            backup_misses: AtomicU64::new(0),
             scratch: scratch_dir(&config),
             config,
             draining,

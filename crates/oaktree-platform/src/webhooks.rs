@@ -1,17 +1,21 @@
 use crate::egress::Outbound;
+use crate::fair_queue::Queue;
 use crate::issues::next_number;
 use crate::operation::{Cx, Page, Run, emit_as, list_page};
 use crate::pipeline_spec::check_patterns;
 use crate::{PlatformError, PlatformService, operation, public_operation};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use oaktree_auth::Ttl;
+use oaktree_auth::{Ttl, random_id};
 use oaktree_crypto::{HashDomain, HybridSignature, hash_domain};
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 const HOOKS: &str = "repo.webhooks";
 const DELIVERIES: &str = "repo.webhook_deliveries";
@@ -26,7 +30,9 @@ const GIVE_UP_AFTER: Ttl = Ttl::days(3);
 const MOST_ATTEMPTS: u32 = 12;
 const MOST_HOOKS: usize = 50;
 const BATCH: usize = 100;
-const AT_ONCE: usize = 32;
+const AT_ONCE: usize = 64;
+const AT_ONCE_PER_OWNER: usize = 8;
+const START_WITHIN: Duration = Duration::from_secs(1);
 const LONGEST_REPLY_KEPT: usize = 2048;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -80,7 +86,7 @@ impl Due {
     }
 
     fn queue_place(&self, at_ns: i64) -> String {
-        format!("{at_ns:020}/{}", self.delivery_place())
+        format!("{}/{at_ns:020}/{:012}/{:020}", self.owner, self.webhook, self.event)
     }
 }
 
@@ -178,10 +184,71 @@ public_operation! {
     }
 }
 
+#[derive(Default)]
+pub struct Sending(Mutex<HashMap<String, usize>>);
+
+impl Sending {
+    fn now(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct Seat<'a> {
+    sending: &'a Sending,
+    owner: &'a str,
+}
+
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        let mut sending = self.sending.now();
+        if let Some(count) = sending.get_mut(self.owner) {
+            *count -= 1;
+            if *count == 0 {
+                sending.remove(self.owner);
+            }
+        }
+    }
+}
+
 struct Claimed {
     due: Due,
     delivery: Delivery,
     url: String,
+}
+
+fn claim_for(
+    tx: &mut Transaction,
+    owner: &str,
+    most: usize,
+    now_ns: i64,
+) -> Result<Vec<Claimed>, PlatformError> {
+    let mut claimed = Vec::new();
+    let waiting: Vec<(String, Due)> = tx.list(DUE, &format!("{owner}/"), None, most)?;
+    for (place, due) in waiting {
+        let at: i64 =
+            place.split('/').nth(1).and_then(|digits| digits.parse().ok()).unwrap_or_default();
+        if at > now_ns {
+            break;
+        }
+        tx.delete(DUE, &place)?;
+        let held: Option<Delivery> = tx.get(DELIVERIES, &due.delivery_place())?;
+        let hook: Option<Webhook> = tx.get(HOOKS, &hook_place(&due.owner, due.webhook))?;
+        let (Some(mut delivery), Some(hook)) = (held, hook) else {
+            continue;
+        };
+        if delivery.state != DeliveryState::Waiting || !hook.active {
+            continue;
+        }
+        delivery.next_attempt_at_ns = Some(CLAIM.after(now_ns));
+        tx.put(DUE, &due.queue_place(CLAIM.after(now_ns)), &due)?;
+        tx.put(DELIVERIES, &due.delivery_place(), &delivery)?;
+        claimed.push(Claimed {
+            due,
+            delivery,
+            url: hook.url,
+        });
+    }
+    Ok(claimed)
 }
 
 enum Reply {
@@ -255,60 +322,60 @@ impl PlatformService {
     }
 
     pub fn send_due_webhooks(&self, now_ns: i64) -> Result<usize, PlatformError> {
-        let claimed = self.claim_due(now_ns)?;
-        let sent = claimed.len();
-        let replies: Vec<(Claimed, Reply)> = std::thread::scope(|scope| {
-            let sending: Vec<_> = claimed
-                .into_iter()
-                .map(|claim| {
-                    scope.spawn(move || {
-                        let reply = self.send(&claim, now_ns);
-                        (claim, reply)
-                    })
-                })
-                .collect();
-            sending.into_iter().filter_map(|one| one.join().ok()).collect()
-        });
-        for (claim, reply) in replies {
-            self.catalog()
-                .transact(|tx| self.record_reply(tx, &claim.due, &reply, now_ns))?;
+        let started = Instant::now();
+        let mut sent = 0;
+        while started.elapsed() < START_WITHIN {
+            let claimed = self.claim_due(now_ns)?;
+            if claimed.is_empty() {
+                break;
+            }
+            sent += claimed.len();
+            std::thread::scope(|scope| {
+                let sending: Vec<_> = claimed
+                    .iter()
+                    .map(|claim| scope.spawn(|| self.deliver(claim, now_ns)))
+                    .collect();
+                sending.into_iter().filter_map(|one| one.join().ok()).collect::<Result<(), _>>()
+            })?;
         }
         Ok(sent)
     }
 
+    fn deliver(&self, claim: &Claimed, now_ns: i64) -> Result<(), PlatformError> {
+        let _seat = Seat {
+            sending: self.sending(),
+            owner: &claim.due.owner,
+        };
+        let reply = self.send(claim, now_ns);
+        self.catalog().transact(|tx| self.record_reply(tx, &claim.due, &reply, now_ns))?;
+        Ok(())
+    }
+
     fn claim_due(&self, now_ns: i64) -> Result<Vec<Claimed>, PlatformError> {
+        let mut sending = self.sending().now();
+        let start = format!("r_{}", random_id()?);
         let (claimed, _) = self.catalog().transact(|tx| -> Result<_, PlatformError> {
-            let waiting: Vec<(String, Due)> = tx.list(DUE, "", None, AT_ONCE)?;
-            let mut claimed = Vec::new();
-            for (place, due) in waiting {
-                let at: i64 = place
-                    .split('/')
-                    .next()
-                    .and_then(|digits| digits.parse().ok())
-                    .unwrap_or_default();
-                if at > now_ns {
-                    break;
+            let mut claimed: Vec<Claimed> = Vec::new();
+            let queue = Queue {
+                space: DUE,
+                within: "",
+                start: &start,
+                parts_in_group: 1,
+            };
+            queue.each_group(tx, |tx, owner| {
+                let busy = sending.get(owner).copied().unwrap_or(0);
+                let free = AT_ONCE_PER_OWNER.saturating_sub(busy).min(AT_ONCE - claimed.len());
+                if free > 0 {
+                    claimed.extend(claim_for(tx, owner, free, now_ns)?);
                 }
-                tx.delete(DUE, &place)?;
-                let held: Option<Delivery> = tx.get(DELIVERIES, &due.delivery_place())?;
-                let hook: Option<Webhook> = tx.get(HOOKS, &hook_place(&due.owner, due.webhook))?;
-                let (Some(mut delivery), Some(hook)) = (held, hook) else {
-                    continue;
-                };
-                if delivery.state != DeliveryState::Waiting || !hook.active {
-                    continue;
-                }
-                delivery.next_attempt_at_ns = Some(CLAIM.after(now_ns));
-                tx.put(DUE, &due.queue_place(CLAIM.after(now_ns)), &due)?;
-                tx.put(DELIVERIES, &due.delivery_place(), &delivery)?;
-                claimed.push(Claimed {
-                    due,
-                    delivery,
-                    url: hook.url,
-                });
-            }
+                let is_full = claimed.len() >= AT_ONCE;
+                Ok(if is_full { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+            })?;
             Ok(claimed)
         })?;
+        for claim in &claimed {
+            *sending.entry(claim.due.owner.clone()).or_default() += 1;
+        }
         Ok(claimed)
     }
 

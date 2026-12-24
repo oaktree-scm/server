@@ -1,10 +1,12 @@
 mod support;
 
 use oaktree_crypto::ObjectId;
+use oaktree_platform::pipelines::{JOB_QUEUE, QueuedJob};
 use oaktree_platform::runners::JOB_RECEIPT;
 use oaktree_platform::secrets::job_secret_context;
 use oaktree_platform::{ErrorKind, PlatformError};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use support::runner::{report, runner};
 use support::{Any, Person, TestResult, World, kind_of};
 
@@ -376,5 +378,31 @@ fn jobs_of_a_suspended_organization_wait_until_it_opens_again() -> TestResult {
     world.call(&olga, "org.administer", rule("resume", json!(true)))?;
     assert!(builder.lease(&world)?.is_some());
     assert_eq!(world.service.backlog(world.now())?.jobs.waiting, 0);
+    Ok(())
+}
+
+#[test]
+fn jobs_nobody_can_take_do_not_hide_the_others() -> TestResult {
+    let Setup { world, alice, .. } = setup()?;
+    let repo = world.call(&alice, "repo.get", json!({ "org": "acme", "repo": "core" }))?;
+    let text = |name: &str| repo[name].as_str().unwrap_or_default().to_string();
+    let (org_id, repo_id) = (text("org_id"), text("id"));
+    world.service.catalog().transact(|tx| -> Result<(), PlatformError> {
+        for number in 0..600 {
+            let stuck = QueuedJob {
+                repo_id: repo_id.clone(),
+                run: 1000 + number,
+                job: "gpu".to_string(),
+                trusted: true,
+                cpus: 1,
+                memory_mb: 256,
+                labels: BTreeSet::from(["gpu".to_string()]),
+            };
+            tx.put(JOB_QUEUE, &stuck.place(&org_id, 1)?, &stuck)?;
+        }
+        Ok(())
+    })?;
+    let own = runner(&world, &alice, "one", false)?;
+    assert_eq!(own.need(&world)?.job.name, "unit");
     Ok(())
 }

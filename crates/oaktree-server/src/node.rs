@@ -89,7 +89,7 @@ async fn open_fronts(
 }
 
 fn start_chores(app: &Arc<App>, background: &mut JoinSet<()>) {
-    for chore in CHORES {
+    for chore in CHORES.iter().flat_map(|chore| std::iter::repeat_n(chore, chore.at_once)) {
         let (app, name) = (Arc::clone(app), chore.name);
         background.spawn(async move {
             loop {
@@ -158,7 +158,15 @@ async fn back_up(app: Arc<App>, settings: Backups, root: Arc<RootKey>) {
         match done {
             Ok(Ok((name, saved, pruned))) => {
                 app.backed_up_at.store(now_ns(), Ordering::Relaxed);
-                tracing::info!(name, ?saved, pruned, "took a backup");
+                app.backup_misses.store(saved.missing.len() as u64, Ordering::Relaxed);
+                tracing::info!(
+                    name,
+                    records = saved.records,
+                    new_objects = saved.new_objects,
+                    missing = saved.missing.len(),
+                    pruned,
+                    "took a backup"
+                );
                 again = FIRST_RETRY;
                 tokio::time::sleep(every).await;
                 continue;
@@ -282,7 +290,13 @@ impl Node {
         own.background.spawn(Arc::clone(&app.hub).keep_looking(catalog));
         start_chores(&app, &mut own.background);
         if let Some(settings) = app.config.backup.clone() {
-            drop(open_vault(&settings).await?);
+            match open_vault(&settings).await {
+                Err(error @ ServerError::Config(_)) => return Err(error),
+                Err(error) => {
+                    tracing::error!(%error, "backups can't be reached now; trying again later");
+                }
+                Ok(_) => {}
+            }
             let root = Arc::new(root_key(&app.config, false)?);
             own.background.spawn(back_up(Arc::clone(&app), settings, root));
         }

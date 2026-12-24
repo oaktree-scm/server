@@ -6,7 +6,9 @@ use oaktree_server::config::{Backups, Bucketed, Clustered, Config};
 use oaktree_server::node::back_up_once;
 use oaktree_testing::bucket::{FakeBucket, KEY_ID, NAME};
 use oaktree_testing::{Any, Bench, Person, Server, free_address};
+use oaktree_storage::{ObjectKind, RawCasWireFrame};
 use serde_json::json;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +31,7 @@ async fn back_up(server: &Server, settings: &Backups) -> Any<(String, usize, usi
         back_up_once(&service, vault.as_ref(), &root, &settings)
     });
     let (name, saved, _) = done.await??;
-    assert_eq!(saved.missing, 0);
+    assert_eq!(saved.missing.len(), 0);
     Ok((name, saved.new_pieces, saved.new_objects))
 }
 
@@ -184,6 +186,52 @@ async fn removing_old_backups_keeps_what_the_others_need() -> Any<()> {
     drop(vault);
     let again = restored(&server, &rules, None).await?;
     check(&again, &ana, &[("a.txt", true)], 0).await?;
+    again.stop().await;
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_one_backup_could_not_read_the_next_one_saves() -> Any<()> {
+    let dir = tempfile::tempdir()?;
+    let rules = settings(Some(dir.path()), None);
+    let server = Server::start().await?;
+    let ana = server.person("ana").await?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
+    let files: [(&str, Option<&[u8]>); 2] = [("a.txt", Some(b"one\n")), ("b.txt", Some(b"two\n"))];
+    let one = Bench::default().change("ana", &ana.key, None, &files, "One")?;
+    ana.land("ana", "app", one).await?;
+
+    let cas = Arc::clone(server.node.app.service.cas());
+    let (_, parts) = cas.encode_blob(b"one\n");
+    let chunk = parts
+        .iter()
+        .find(|(kind, _)| *kind == ObjectKind::Chunk)
+        .map(|(kind, bytes)| RawCasWireFrame::packed(*kind, bytes))
+        .ok_or("no chunk")??;
+    cas.collect(&HashSet::from([chunk.id]), Duration::ZERO)?;
+    let root = Arc::new(root_key(&server.node.app.config, false)?);
+    let service = Arc::clone(&server.node.app.service);
+    let back_up = || {
+        let (service, root, rules) = (Arc::clone(&service), Arc::clone(&root), rules.clone());
+        async move {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let vault = open_vault(&rules).await?;
+            let work = move || back_up_once(&service, vault.as_ref(), &root, &rules);
+            Any::Ok(tokio::task::spawn_blocking(work).await??.1)
+        }
+    };
+    for _ in 0..2 {
+        assert_eq!(back_up().await?.missing, BTreeSet::from([chunk.id]));
+    }
+    let again = restored(&server, &rules, None).await?;
+    check(&again, &ana, &[("a.txt", false), ("b.txt", true)], 0).await?;
+    again.stop().await;
+    cas.put_raw_wire_batch_verified(std::slice::from_ref(&chunk))?;
+    let saved = back_up().await?;
+    assert_eq!((saved.missing.len(), saved.new_objects), (0, 1));
+    let again = restored(&server, &rules, None).await?;
+    check(&again, &ana, &[("a.txt", true), ("b.txt", true)], 0).await?;
     again.stop().await;
     server.stop().await;
     Ok(())

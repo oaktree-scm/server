@@ -23,6 +23,7 @@ use oaktree_protocol::{
 };
 use oaktree_storage::{LOCK_FILE, ObjectKind, RawCasWireFrame, SegmentCas, SegmentCasConfig, StorageError, free_space};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -354,7 +355,7 @@ async fn fetch(
         let promise = Promise {
             pinned,
             with_contents,
-            theirs,
+            theirs: theirs.into_iter().collect(),
         };
         if let Err(refusal) = pass_on(&cache, answer, &promise, &flow).await {
             flow.fail(refusal.failure.message).await;
@@ -366,7 +367,7 @@ async fn fetch(
 struct Promise {
     pinned: Arc<Both>,
     with_contents: bool,
-    theirs: Vec<ObjectId>,
+    theirs: HashSet<ObjectId>,
 }
 
 struct Outgoing<'a> {

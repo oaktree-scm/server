@@ -1,5 +1,6 @@
 use crate::checks::CheckState;
 use crate::directory::validate_slug;
+use crate::fair_queue::Queue;
 use crate::job_cache::{MOST_OBSERVED, Observed};
 use crate::objects::in_pool;
 use crate::operation::{Cx, Page, Run, list_page};
@@ -23,6 +24,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
 const RUNNERS: &str = "sys.runners";
 const POOLS: &str = "sys.runner_pools";
@@ -31,7 +33,6 @@ const HOSTED: &str = "hosted";
 const LEASE: Ttl = Ttl::seconds(90);
 const SESSION: Ttl = Ttl::hours(1);
 const GRACE: Ttl = Ttl::minutes(10);
-const LOOK_AHEAD: usize = 500;
 const SPREAD: usize = 8;
 const MOST_LOST_RUNNERS: u32 = 3;
 const MOST_LOOKED_AT: usize = 1000;
@@ -440,39 +441,58 @@ impl LeaseJob {
             if !is_open(cx.tx, org_id)? {
                 return Ok(Vec::new());
             }
-            let mut waiting: Vec<(String, QueuedJob)> =
-                cx.tx.list(JOB_QUEUE, &format!("{org_id}/"), None, LOOK_AHEAD)?;
-            waiting.retain(|(_, queued)| fits(self, runner, queued));
+            let mut waiting = Vec::new();
+            let own = Queue {
+                space: JOB_QUEUE,
+                within: &format!("{org_id}/"),
+                start: "",
+                parts_in_group: 2,
+            };
+            own.each_group(cx.tx, |tx, group| {
+                waiting.extend(self.fitting(tx, runner, group)?);
+                Ok(ControlFlow::Continue(()))
+            })?;
+            let since = |place: &str| place.split('/').nth(2).unwrap_or_default().to_string();
+            waiting.sort_by_cached_key(|(place, _)| since(place));
             return Ok(waiting);
         }
-        let start = format!("o_{}", random_id()?);
-        let mut waiting: Vec<(String, QueuedJob)> =
-            cx.tx.list(JOB_QUEUE, "", Some(&start), LOOK_AHEAD)?;
-        if waiting.is_empty() {
-            waiting = cx.tx.list(JOB_QUEUE, "", None, LOOK_AHEAD)?;
-        }
-        waiting.retain(|(_, queued)| fits(self, runner, queued));
         let limit = cx.service.settings().hosted_jobs_per_org;
         let mut allowed: BTreeMap<String, bool> = BTreeMap::new();
         let mut found = Vec::new();
-        for (place, queued) in waiting {
-            let org_id = place.split('/').next().unwrap_or_default().to_string();
+        let shared = Queue {
+            space: JOB_QUEUE,
+            within: "",
+            start: &format!("o_{}", random_id()?),
+            parts_in_group: 2,
+        };
+        shared.each_group(cx.tx, |tx, group| {
+            let org_id = group.split('/').next().unwrap_or_default().to_string();
             let free = match allowed.get(&org_id) {
                 Some(free) => *free,
                 None => {
-                    let free = is_open(cx.tx, &org_id)? && hosted_jobs(cx.tx, &org_id)? < limit;
+                    let free = is_open(tx, &org_id)? && hosted_jobs(tx, &org_id)? < limit;
                     allowed.insert(org_id, free);
                     free
                 }
             };
             if free {
-                found.push((place, queued));
+                found.extend(self.fitting(tx, runner, group)?);
             }
-            if found.len() >= SPREAD {
-                break;
-            }
-        }
+            Ok(if found.len() >= SPREAD { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+        })?;
         Ok(found)
+    }
+
+    fn fitting(
+        &self,
+        tx: &mut Transaction,
+        runner: &Runner,
+        group: &str,
+    ) -> Result<Vec<(String, QueuedJob)>, PlatformError> {
+        let mut waiting: Vec<(String, QueuedJob)> =
+            tx.list(JOB_QUEUE, &format!("{group}/"), None, SPREAD)?;
+        waiting.retain(|(_, queued)| fits(self, runner, queued));
+        Ok(waiting)
     }
 }
 

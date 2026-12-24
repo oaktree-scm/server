@@ -229,6 +229,16 @@ fn remember_key<O: Operation>(caller: &Caller, owner: &str, key: &str) -> String
     format!("{owner}/{}", digest.to_hex())
 }
 
+fn check_trial(spec: &Spec, dry_run: bool) -> Result<(), PlatformError> {
+    if dry_run && !spec.reads() && spec.commits == Commits::Secret {
+        return Err(PlatformError::Validation(format!(
+            "'{}' answers with a secret, so it can't be tried out",
+            spec.name
+        )));
+    }
+    Ok(())
+}
+
 impl PlatformService {
     pub fn invoke<O: Run>(
         &self,
@@ -264,6 +274,7 @@ impl PlatformService {
             now_ns,
         )?;
         self.check_second_person::<O>(tx, &permit, approval)?;
+        check_trial(&O::SPEC, options.dry_run)?;
         let transactional = !O::SPEC.reads() && O::SPEC.commits != Commits::ByItself;
         let memory = match &options.idempotency_key {
             Some(key) if transactional => {
@@ -391,6 +402,7 @@ impl PlatformService {
         dry_run: bool,
         now_ns: i64,
     ) -> Result<(O::Output, Committed), PlatformError> {
+        check_trial(&O::SPEC, dry_run)?;
         let limits = self.auth().rate_limiter();
         if limits.is_quarantined(peer, now_ns) {
             return Err(AuthError::Quarantined.into());

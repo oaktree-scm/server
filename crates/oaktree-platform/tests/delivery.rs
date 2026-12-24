@@ -3,8 +3,8 @@ mod support;
 use oaktree_platform::egress::{Egress, Inbound, Outbound};
 use oaktree_platform::{ErrorKind, Settings};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use support::runner::runner;
 use support::{Any, Person, TestResult, World, kind_of};
 
@@ -319,5 +319,74 @@ fn guarded_operations_need_a_second_person() -> TestResult {
     });
     let crossing = world.call(ben, "proposal.create", elsewhere);
     assert_eq!(kind_of(crossing), Some(ErrorKind::Forbidden));
+    Ok(())
+}
+
+struct Stuck {
+    held: Mutex<bool>,
+    freed: Condvar,
+    slow: AtomicUsize,
+    quick: AtomicUsize,
+}
+
+impl Egress for Stuck {
+    fn send(&self, request: Outbound) -> Result<Inbound, String> {
+        if request.url.host_str() == Some("slow.example.com") {
+            self.slow.fetch_add(1, Ordering::SeqCst);
+            let held = self.held.lock().map_err(|e| e.to_string())?;
+            drop(self.freed.wait_while(held, |held| *held).map_err(|e| e.to_string())?);
+        } else {
+            self.quick.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(Inbound {
+            status: 200,
+            headers: Vec::new(),
+            body: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn one_slow_receiver_does_not_hold_up_the_others() -> TestResult {
+    let egress = Arc::new(Stuck {
+        held: Mutex::new(true),
+        freed: Condvar::new(),
+        slow: AtomicUsize::new(0),
+        quick: AtomicUsize::new(0),
+    });
+    let world = World::with_egress(Settings::default(), egress.clone())?;
+    for (name, host) in [("ana", "slow.example.com"), ("ben", "quick.example.com")] {
+        let who = world.person(name)?;
+        world.call(&who, "repo.create", json!({ "org": name, "name": "app" }))?;
+        let hook = json!({
+            "org": name, "repo": "app", "url": format!("https://{host}/x"), "events": ["issue.*"],
+        });
+        world.call(&who, "webhook.set", hook)?;
+        for number in 0..30 {
+            let issue = json!({ "org": name, "repo": "app", "title": format!("Issue {number}") });
+            world.call(&who, "issue.create", issue)?;
+        }
+    }
+    let service = &world.service;
+    service.collect_webhook_news(world.now())?;
+    let sent = std::thread::scope(|scope| -> Any<(usize, usize)> {
+        let stuck = scope.spawn(|| service.send_due_webhooks(world.now()));
+        for _ in 0..500 {
+            if egress.slow.load(Ordering::SeqCst) == 8 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let rounds = (0..10).try_for_each(|_| service.send_due_webhooks(world.now()).map(|_| ()));
+        let sent = (egress.quick.load(Ordering::SeqCst), egress.slow.load(Ordering::SeqCst));
+        *egress.held.lock().map_err(|e| e.to_string())? = false;
+        egress.freed.notify_all();
+        rounds?;
+        stuck.join().map_err(|_| "a round crashed")??;
+        Ok(sent)
+    })?;
+    assert_eq!(sent, (30, 8));
+    while service.send_due_webhooks(world.now())? > 0 {}
+    assert_eq!(egress.slow.load(Ordering::SeqCst), 30, "some were sent twice or never");
     Ok(())
 }

@@ -15,6 +15,7 @@ pub mod edits;
 pub mod egress;
 pub mod experiments;
 pub mod explain;
+pub mod fair_queue;
 pub mod federation;
 pub mod following;
 pub mod history;
@@ -237,6 +238,7 @@ pub struct PlatformService {
     egress: Arc<dyn Egress>,
     landings: Arc<readiness::Landings>,
     upload_counts: Arc<upload_counts::UploadCounts>,
+    sending: webhooks::Sending,
 }
 
 impl PlatformService {
@@ -267,6 +269,7 @@ impl PlatformService {
             egress: Arc::new(NoEgress),
             landings: Arc::default(),
             upload_counts: Arc::default(),
+            sending: webhooks::Sending::default(),
         })
     }
 
@@ -292,6 +295,10 @@ impl PlatformService {
 
     pub fn landing(&self) -> &LandingCoordinator {
         &self.landing
+    }
+
+    pub(crate) fn sending(&self) -> &webhooks::Sending {
+        &self.sending
     }
 
     pub fn landings(&self) -> &Arc<readiness::Landings> {

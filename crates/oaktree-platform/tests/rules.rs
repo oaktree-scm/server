@@ -351,9 +351,95 @@ fn a_whole_branch_is_merged_into_another_on_the_server() -> TestResult {
     let merge = at(json!({ "from": "side", "into": "main", "land": true }));
     let done = world.call(&ana, "change.merge", merge)?;
     assert_eq!(done["landing"]["status"], "landed", "{done}");
-    let file = world.call(&ana, "file.get", at(json!({ "revision": "main", "path": "b" })))?;
+    let file = world.call(&ana, "file.read", at(json!({ "revision": "main", "path": "b" })))?;
     assert_eq!(file["text"], "2\n");
     let blame = world.call(&ana, "file.blame", at(json!({ "revision": "main", "path": "b" })))?;
     assert_eq!(blame["spans"][0]["origin_changeset"], json!(two));
+    Ok(())
+}
+
+#[test]
+fn an_approval_counts_only_for_the_branch_it_was_given_for() -> TestResult {
+    let (world, ana, ben) = shared()?;
+    let policy = json!({ "approvals_needed": 1, "protected_branches": ["release/*"] });
+    world.call(&ana, "repo.set_policy", at(json!({ "policy": policy })))?;
+    let one = world.change(&ben, "ana", "app", None, &[("a", Some("1\n"))])?;
+    let review = at(json!({ "title": "t", "branch": "side", "changes": [one] }));
+    world.call(&ben, "review.create", review)?;
+    let approve = at(json!({ "number": 1, "verdict": "approve", "head": one }));
+    world.call(&ana, "review.verdict", approve.clone())?;
+    world.call(&ben, "review.update", at(json!({ "number": 1, "branch": "main" })))?;
+    let shown = world.call(&ana, "review.get", at(json!({ "number": 1 })))?;
+    let why = shown["verdicts"][0]["does_not_count"].as_str().unwrap_or_default();
+    assert!(why.contains("meant for 'side'"), "{shown}");
+    let land = || world.call(&ben, "review.land", at(json!({ "number": 1 })));
+    assert_eq!(kind_of(land()), Some(ErrorKind::Forbidden));
+    world.call(&ana, "review.verdict", approve)?;
+    assert_eq!(land()?["status"], "landed");
+    Ok(())
+}
+
+#[test]
+fn a_protected_branch_starts_only_from_what_was_landed() -> TestResult {
+    let (world, ana, ben) = shared()?;
+    let policy = json!({ "approvals_needed": 1, "protected_branches": ["release/*"] });
+    let one = world.change(&ana, "ana", "app", None, &[("a", Some("1\n"))])?;
+    let set = |who: &Person, name: &str, target: ObjectId, force: bool| {
+        world.call(who, "ref.set", at(json!({ "name": name, "target": target, "force": force })))
+    };
+    let review = at(json!({ "title": "t", "branch": "main", "changes": [one] }));
+    world.call(&ana, "review.create", review)?;
+    assert_eq!(kind_of(set(&ben, "heads/main", one, false)), Some(ErrorKind::Forbidden));
+    world.call(&ana, "change.land", at(json!({ "branch": "main", "changes": [one] })))?;
+    world.call(&ana, "repo.set_policy", at(json!({ "policy": policy })))?;
+    let two = world.change(&ben, "ana", "app", [one], &[("a", Some("2\n"))])?;
+    let review = at(json!({ "title": "t", "branch": "main", "changes": [two] }));
+    world.call(&ben, "review.create", review)?;
+    assert_eq!(kind_of(set(&ben, "heads/release/1", two, true)), Some(ErrorKind::Forbidden));
+    assert_eq!(kind_of(set(&ana, "heads/release/1", two, false)), Some(ErrorKind::Forbidden));
+    set(&ben, "heads/release/1", one, false)?;
+    set(&ben, "heads/try", two, false)?;
+    set(&ana, "heads/release/2", two, true)?;
+    Ok(())
+}
+
+#[test]
+fn landing_on_work_nobody_vouched_for_does_not_vouch_for_it() -> TestResult {
+    let (world, ana, _) = shared()?;
+    let base = world.change(&ana, "ana", "app", None, &[("a", Some("1\n"))])?;
+    world.call(&ana, "change.land", at(json!({ "branch": "main", "changes": [base] })))?;
+    let outsider = world.person("cat")?;
+    let grant = |role: &str| at(json!({ "account": "cat", "role": role }));
+    world.call(&ana, "collaborator.set", grant("write"))?;
+    let theirs = world.change(&outsider, "ana", "app", [base], &[("a", Some("2\n"))])?;
+    world.call(&ana, "collaborator.set", grant("triage"))?;
+    let review = at(json!({ "title": "t", "branch": "main", "changes": [theirs] }));
+    world.call(&outsider, "review.create", review)?;
+    let mine = world.change(&ana, "ana", "app", [theirs], &[("b", Some("1\n"))])?;
+    let land = at(json!({ "branch": "side", "changes": [mine] }));
+    let landed = world.call(&ana, "change.land", land.clone())?;
+    assert_eq!(landed["status"], "conflicted", "{landed}");
+    let start = at(json!({ "name": "heads/side", "target": theirs }));
+    world.call(&ana, "ref.set", start)?;
+    assert_eq!(world.call(&ana, "change.land", land)?["status"], "landed");
+    let repo = world.call(&ana, "repo.get", at(json!({})))?;
+    let repo_id = repo["id"].as_str().ok_or("no id")?;
+    let vouched = |id: &ObjectId| -> Any<bool> {
+        Ok(world.service.catalog().look(|tx| oaktree_platform::objects::is_vouched(tx, repo_id, id))?)
+    };
+    assert!(vouched(&base)?);
+    assert!(!vouched(&theirs)? && !vouched(&mine)?);
+    Ok(())
+}
+
+#[test]
+fn what_answers_with_a_secret_cannot_be_tried_out() -> TestResult {
+    let (world, ana, _) = shared()?;
+    let options = Options {
+        dry_run: true,
+        idempotency_key: None,
+    };
+    let tried = world.call_with(&ana.caller, "token.create", json!({}), &options);
+    assert!(tried.is_err_and(|error| error.to_string().contains("can't be tried out")));
     Ok(())
 }

@@ -17,7 +17,7 @@ use crate::reviews::{
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{
     AuthError, Caller, Identity, Land, Permissions, Permit, RepoName, RepoRef,
-    SecretPushScanner, audit_permit,
+    SecretPushScanner, Subject, audit_permit, load_account,
 };
 use oaktree_core::{Changeset, RepoPath};
 use oaktree_crypto::{ObjectId};
@@ -175,6 +175,7 @@ pub struct Scales {
     repo: Repo,
     agents: AgentPolicy,
     head: ObjectId,
+    branch: String,
     authors: BTreeSet<String>,
     sponsor: String,
     by_agent: bool,
@@ -197,6 +198,7 @@ impl Scales {
         Ok(Self {
             agents: require_org(tx, &repo.org_id)?.agent_policy,
             head: review.head()?,
+            branch: review.branch.clone(),
             sponsor: review.sponsor.clone(),
             by_agent: review.by_agent,
             authors,
@@ -211,6 +213,10 @@ impl Scales {
     ) -> Result<Option<String>, PlatformError> {
         if verdict.head != self.head {
             return Ok(Some("a newer version was uploaded since".to_string()));
+        }
+        if verdict.branch != self.branch {
+            let was_for = verdict.branch.trim_start_matches("heads/");
+            return Ok(Some(format!("it was given when these changes were meant for '{was_for}'")));
         }
         if verdict.kind != VerdictKind::Approve {
             return Ok(None);
@@ -235,6 +241,11 @@ impl Scales {
             agent: verdict.agent.as_ref(),
             via_installation: None,
         };
+        if let Subject::Account { id } = &verdict.subject
+            && load_account(tx, id)?.is_none_or(|account| account.disabled)
+        {
+            return Ok(Some("that account was stopped".to_string()));
+        }
         let grant = grant_on_repo(tx, &who, &self.repo)?;
         Ok((!grant.permissions.contains(Permissions::APPROVE))
             .then(|| "they may no longer approve here".to_string()))
@@ -399,7 +410,13 @@ impl PlatformService {
                 add_to_pool(tx, &repo.id, landed.objects, now_ns)?;
                 let ids = || landed.stack.iter().flat_map(|c| [c.submitted_id, c.landed_id]);
                 admit(tx, &repo.id, ids())?;
-                vouch(tx, &repo.id, ids())?;
+                let has_vouched_base = match &landed.parent {
+                    Some(tip) => is_vouched(tx, &repo.id, tip)?,
+                    None => true,
+                };
+                if has_vouched_base {
+                    vouch(tx, &repo.id, ids())?;
+                }
                 record_contributions(tx, &permit, &landing, landed.stack, now_ns)?;
                 let Some(last) = landed.stack.last() else {
                     return Ok(());
