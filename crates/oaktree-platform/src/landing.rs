@@ -10,9 +10,9 @@ use crate::operation::{Cx, Page, Run, emit_event, list_page};
 use crate::pipeline_spec::Trigger;
 use crate::pipelines::{Purpose, Scheduler, Start};
 use crate::orgs::{AgentPolicy, load_team, require_org};
-use crate::repos::{Repo, RepoPolicy, branch_ref, require_repo};
+use crate::repos::{Repo, branch_ref, require_repo};
 use crate::reviews::{
-    Review, Verdict, VerdictKind, load_review, mark_landed, open_comments, open_review_of, verdicts,
+    Review, Verdict, VerdictKind, close_covered, load_review, mark_landed, open_comments, open_review_of, verdicts,
 };
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{
@@ -68,6 +68,7 @@ pub enum LandReport {
         onto: Option<ObjectId>,
         needs_rebase: bool,
         files_changed: usize,
+        changes: usize,
     },
     Conflicted {
         tip: Option<ObjectId>,
@@ -87,6 +88,10 @@ pub struct Contribution {
     pub files: usize,
     pub message: String,
     pub landed_at_ns: i64,
+}
+
+fn approvals_of(needed: usize) -> String {
+    if needed == 1 { "1 approval".to_string() } else { format!("{needed} approvals") }
 }
 
 fn blocked(reason: impl Into<String>) -> PlatformError {
@@ -158,6 +163,76 @@ struct Gate<'a> {
     landing: &'a StackLanding,
     repo: &'a Repo,
     now_ns: i64,
+}
+
+pub struct Scales {
+    repo: Repo,
+    agents: AgentPolicy,
+    head: ObjectId,
+    authors: BTreeSet<String>,
+    sponsor: String,
+    by_agent: bool,
+}
+
+impl Scales {
+    pub fn new(
+        tx: &mut Transaction,
+        repo: Repo,
+        review: &Review,
+        stack: &[Changeset],
+    ) -> Result<Self, PlatformError> {
+        let mut authors = BTreeSet::from([review.author.clone()]);
+        for changeset in stack {
+            authors.insert(changeset.author.clone());
+            for contributor in changeset.decode_contributors()? {
+                authors.insert(contributor.contribution.contributor_id);
+            }
+        }
+        Ok(Self {
+            agents: require_org(tx, &repo.org_id)?.agent_policy,
+            head: review.head()?,
+            sponsor: review.sponsor.clone(),
+            by_agent: review.by_agent,
+            authors,
+            repo,
+        })
+    }
+
+    pub fn why_not(
+        &self,
+        tx: &mut Transaction,
+        verdict: &Verdict,
+    ) -> Result<Option<String>, PlatformError> {
+        if verdict.head != self.head {
+            return Ok(Some("a newer version was uploaded since".to_string()));
+        }
+        if verdict.kind != VerdictKind::Approve {
+            return Ok(None);
+        }
+        let who = &verdict.reviewer;
+        if !verdict.is_person && !self.agents.approvals_count {
+            return Ok(Some("approvals by agents don't count in this organization".to_string()));
+        }
+        if self.authors.contains(who) {
+            return Ok(Some(format!("'{who}' wrote part of these changes; someone else has to approve")));
+        }
+        let agent_involved = verdict.agent.is_some() || self.by_agent;
+        let must_differ = self.repo.policy.independent_reviewer
+            || (self.agents.approvals_need_other_sponsor && agent_involved);
+        if must_differ && verdict.subject.key() == self.sponsor {
+            return Ok(Some(format!(
+                "these changes were made in the name of '{who}'; someone else has to approve"
+            )));
+        }
+        let who = Identity {
+            subject: &verdict.subject,
+            agent: verdict.agent.as_ref(),
+            via_installation: None,
+        };
+        let grant = grant_on_repo(tx, &who, &self.repo)?;
+        Ok((!grant.permissions.contains(Permissions::APPROVE))
+            .then(|| "they may no longer approve here".to_string()))
+    }
 }
 
 struct Approvals {
@@ -261,6 +336,7 @@ impl PlatformService {
                 onto: predicted_parent,
                 needs_rebase: would_auto_rebase,
                 files_changed: touched_paths,
+                changes: landing.stack.len(),
             },
             Ok(LandOutcome::Conflicted {
                 current_tip,
@@ -328,6 +404,14 @@ impl PlatformService {
                     .map(|c| c.message.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
+                close_covered(
+                    tx,
+                    &repo.id,
+                    &landing.target_ref,
+                    landing.review,
+                    landed.stack,
+                    now_ns,
+                )?;
                 if let Some(number) = landing.review {
                     let review = mark_landed(tx, &repo.id, number, landed.stack, now_ns)?;
                     text = format!("{text}\n{}\n{}", review.title, review.description);
@@ -617,44 +701,21 @@ impl Rules<'_> {
         }
     }
 
-    fn authors(&self, review: &Review) -> Result<BTreeSet<String>, PlatformError> {
-        let mut authors = BTreeSet::from([review.author.clone()]);
-        for changeset in &self.landing.stack {
-            authors.insert(changeset.author.clone());
-            for contributor in changeset.decode_contributors()? {
-                authors.insert(contributor.contribution.contributor_id);
-            }
-        }
-        Ok(authors)
-    }
-
     fn gather_approvals(
         &self,
         tx: &mut Transaction,
         review: &Review,
-        agents: &AgentPolicy,
     ) -> Result<Approvals, PlatformError> {
-        let head = review.head()?;
         let mut approvals = Approvals {
             everyone: BTreeSet::new(),
             people: BTreeSet::new(),
         };
-        let authors = self.authors(review)?;
+        let scales = Scales::new(tx, self.repo.clone(), review, &self.landing.stack)?;
         for verdict in verdicts(tx, &self.repo.id, review.number)? {
-            if verdict.head != head {
-                continue;
+            if verdict.head == scales.head && verdict.kind == VerdictKind::RequestChanges {
+                return Err(blocked(format!("'{}' requested changes", verdict.reviewer)));
             }
-            match verdict.kind {
-                VerdictKind::RequestChanges => {
-                    return Err(blocked(format!("'{}' requested changes", verdict.reviewer)));
-                }
-                VerdictKind::Approve => {}
-            }
-            let counts = (verdict.is_person || agents.approvals_count)
-                && !authors.contains(&verdict.reviewer)
-                && is_independent(&verdict, review, &self.repo.policy, agents)
-                && self.may_still_approve(tx, &verdict)?;
-            if counts {
+            if verdict.kind == VerdictKind::Approve && scales.why_not(tx, &verdict)?.is_none() {
                 if verdict.is_person {
                     approvals.people.insert(verdict.reviewer.clone());
                 }
@@ -662,20 +723,6 @@ impl Rules<'_> {
             }
         }
         Ok(approvals)
-    }
-
-    fn may_still_approve(
-        &self,
-        tx: &mut Transaction,
-        verdict: &Verdict,
-    ) -> Result<bool, PlatformError> {
-        let who = Identity {
-            subject: &verdict.subject,
-            agent: verdict.agent.as_ref(),
-            via_installation: None,
-        };
-        let grant = grant_on_repo(tx, &who, self.repo)?;
-        Ok(grant.permissions.contains(Permissions::APPROVE))
     }
 
     fn check_approvals(
@@ -705,7 +752,7 @@ impl Rules<'_> {
                         review.number
                     )));
                 }
-                self.gather_approvals(tx, review, &agents)?
+                self.gather_approvals(tx, review)?
             }
             None => Approvals {
                 everyone: BTreeSet::new(),
@@ -719,11 +766,18 @@ impl Rules<'_> {
             let given = approvals.everyone.len();
             return Err(blocked(match review {
                 Some(review) => {
-                    format!("review {} has {given} of the {needed} approvals it needs", review.number)
+                    format!(
+                        "review {0} has {given} of the {1} it needs; 'review get {0}' shows which \
+                         ones count",
+                        review.number,
+                        approvals_of(needed)
+                    )
                 }
                 None => format!(
-                    "changes on this branch need {needed} approvals; ask for them with 'propose', \
-                     or 'propose --review <number>' for a new version of a review"
+                    "changes on '{}' need {}; ask with 'propose', or 'propose --review <number>' \
+                     for a new version of a review",
+                    self.landing.target_ref.trim_start_matches("heads/"),
+                    approvals_of(needed)
                 ),
             }));
         }
@@ -774,18 +828,6 @@ impl Rules<'_> {
         }
         Ok(())
     }
-}
-
-fn is_independent(
-    verdict: &Verdict,
-    review: &Review,
-    policy: &RepoPolicy,
-    agents: &AgentPolicy,
-) -> bool {
-    let agent_involved = verdict.agent.is_some() || review.by_agent;
-    let must_differ = policy.independent_reviewer
-        || (agents.approvals_need_other_sponsor && agent_involved);
-    !must_differ || verdict.subject.key() != review.sponsor
 }
 
 operation! {

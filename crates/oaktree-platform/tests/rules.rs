@@ -60,7 +60,8 @@ fn an_agents_approval_counts_only_if_the_organization_says_so() -> TestResult {
     let made = world.call(&ana, "token.create", json!({ "agent": { "name": "helper" } }))?;
     let agent = world.caller(made["token"].as_str().unwrap_or_default())?;
     let approve = at(json!({ "number": 1, "verdict": "approve", "head": one }));
-    world.call_as(&agent, "review.verdict", approve)?;
+    let given = world.call_as(&agent, "review.verdict", approve)?;
+    assert!(given["does_not_count"].as_str().is_some_and(|why| why.contains("agents")), "{given}");
     let land = || world.call(&ben, "review.land", at(json!({ "number": 1 })));
     assert_eq!(kind_of(land()), Some(ErrorKind::Forbidden));
     let policy = json!({ "org": "ana", "agent_policy": { "approvals_count": true } });
@@ -236,5 +237,57 @@ fn an_account_for_automation_keeps_to_its_place_and_can_be_stopped() -> TestResu
     world.call(&ana, "service_account.remove", stop)?;
     assert!(seen("app").is_err());
     assert!(world.sign_in("svc.ana.deploy", bot.key).is_err());
+    Ok(())
+}
+
+#[test]
+fn an_approval_that_does_not_count_says_why() -> TestResult {
+    let (world, ana, ben) = shared()?;
+    world.call(&ana, "repo.set_policy", at(json!({ "policy": { "approvals_needed": 1 } })))?;
+    let one = world.change(&ana, "ana", "app", None, &[("a", Some("1\n"))])?;
+    let review = |changes: Value| at(json!({ "title": "t", "branch": "main", "changes": changes }));
+    world.call(&ana, "review.create", review(json!([one])))?;
+    let two = world.change(&ben, "ana", "app", Some(one), &[("b", Some("1\n"))])?;
+    world.call(&ana, "review.update", at(json!({ "number": 1, "changes": [one, two] })))?;
+    let approve = at(json!({ "number": 1, "verdict": "approve", "head": two }));
+    let given = world.call(&ben, "review.verdict", approve)?;
+    let why = given["does_not_count"].as_str().unwrap_or_default();
+    assert!(why.contains("'ben' wrote part"), "{given}");
+    let shown = world.call(&ana, "review.get", at(json!({ "number": 1 })))?;
+    assert_eq!(shown["verdicts"][0]["does_not_count"], given["does_not_count"]);
+    let refused = world.call(&ana, "review.land", at(json!({ "number": 1 }))).err().ok_or("it landed")?;
+    assert!(refused.to_string().contains("0 of the 1 approval"), "{refused}");
+
+    let again = world.call(&ana, "review.create", review(json!([one, two])));
+    assert!(again.is_err_and(|error| error.to_string().contains("propose --review 1")));
+    let mut separate = review(json!([one]));
+    separate["separate"] = json!(true);
+    world.call(&ana, "review.create", separate)?;
+    let cat = world.person("cat")?;
+    world.call(&ana, "collaborator.set", at(json!({ "account": "cat", "role": "write" })))?;
+    let approve = at(json!({ "number": 1, "verdict": "approve", "head": two }));
+    assert_eq!(world.call(&cat, "review.verdict", approve)?["does_not_count"], Value::Null);
+    let ready = world.call_with(
+        &cat.caller,
+        "review.land",
+        at(json!({ "number": 1 })),
+        &Options { dry_run: true, idempotency_key: None },
+    )?;
+    assert_eq!(ready["changes"], 2);
+    world.call(&cat, "review.land", at(json!({ "number": 1 })))?;
+    let other = world.call(&ana, "review.get", at(json!({ "number": 2 })))?;
+    assert_eq!(other["review"]["state"], "landed", "its changes landed with the other review");
+    Ok(())
+}
+
+#[test]
+fn a_broken_pipeline_file_says_what_is_wrong_with_it() -> TestResult {
+    let (world, ana, _) = shared()?;
+    let one = world.change(&ana, "ana", "app", None, &[("oak.toml", Some("[pipelines.x]\nwhat = 1\n"))])?;
+    let review = at(json!({ "title": "t", "branch": "main", "changes": [one] }));
+    world.call(&ana, "review.create", review)?;
+    let shown = world.call(&ana, "review.get", at(json!({ "number": 1 })))?;
+    let reason = shown["checks"][0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("what"), "{shown}");
     Ok(())
 }

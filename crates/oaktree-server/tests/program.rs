@@ -141,19 +141,24 @@ async fn a_cluster_backs_up_soon_after_it_starts() -> Any<()> {
         settings: &backups,
     };
     let servers = Processes::start(Path::new(env!("CARGO_BIN_EXE_oak-server")), &shape).await?;
+    let points = || std::fs::read_dir(outside.path().join("points")).map_or(0, Iterator::count);
+    let another = async |before: usize| -> Any<()> {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while points() == before {
+            assert!(Instant::now() < deadline, "the cluster took no backup");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Ok(())
+    };
+    another(0).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = points();
     for node in &servers.nodes {
         node.kill()?;
     }
-    let points = || std::fs::read_dir(outside.path().join("points")).map(Iterator::count);
-    let before = points().unwrap_or(0);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     for node in &servers.nodes {
         node.start()?;
     }
-    let deadline = Instant::now() + Duration::from_secs(40);
-    while points().unwrap_or(0) == before {
-        assert!(Instant::now() < deadline, "the cluster took no backup");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    Ok(())
+    another(before).await
 }

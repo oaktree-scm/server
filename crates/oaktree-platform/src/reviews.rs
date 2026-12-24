@@ -1,7 +1,7 @@
 use crate::browse::{FileDiff, diff_trees};
 use crate::checks::{Check, checks_of};
 use crate::issues::{check_body, check_title, next_number, numbered};
-use crate::landing::{LandReport, StackLanding, Via};
+use crate::landing::{LandReport, Scales, StackLanding, Via};
 use crate::merge_queue::{QueueEntry, queue_entry};
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::objects::vouch_for_stack;
@@ -9,7 +9,7 @@ use crate::pipelines::{Purpose, ReviewVersion};
 use crate::repos::{branch_ref, require_repo};
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{AgentPassport, Permissions, Subject};
-use oaktree_core::RepoPath;
+use oaktree_core::{Changeset, RepoPath};
 use oaktree_crypto::{HybridSignature, ObjectId};
 use oaktree_derive::TreeStager;
 use oaktree_merge::LandedChangeset;
@@ -178,6 +178,37 @@ pub fn open_comments(
         .count())
 }
 
+pub fn close_covered(
+    tx: &mut Transaction,
+    repo_id: &str,
+    branch: &str,
+    landed_by: Option<u64>,
+    landed: &[LandedChangeset],
+    now_ns: i64,
+) -> Result<(), PlatformError> {
+    for ids in landed {
+        let place = proposed_place(repo_id, branch, &ids.submitted_id);
+        let Some(number) = tx.get::<u64>(PROPOSED, &place)?.filter(|own| Some(*own) != landed_by) else {
+            continue;
+        };
+        let review = load_review(tx, repo_id, number)?;
+        let own: Vec<LandedChangeset> = landed
+            .iter()
+            .filter(|ids| review.latest().is_ok_and(|it| it.changes.contains(&ids.submitted_id)))
+            .cloned()
+            .collect();
+        let is_whole = own.len() == review.latest()?.changes.len();
+        if review.state == ReviewState::Open
+            && review.branch == branch
+            && is_whole
+            && queue_entry(tx, repo_id, number)?.is_none()
+        {
+            mark_landed(tx, repo_id, number, &own, now_ns)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn mark_landed(
     tx: &mut Transaction,
     repo_id: &str,
@@ -285,6 +316,9 @@ operation! {
         reviewers: BTreeSet<String>,
         #[serde(default)]
         draft: bool,
+        #[serde(default)]
+        #[schemars(description = "Open it even if one of your reviews has some of these changes")]
+        separate: bool,
     }
     repo Review => Review
 }
@@ -294,8 +328,19 @@ impl Run for CreateReview {
         check_title(&self.title)?;
         check_body(&self.description)?;
         let branch = branch_ref(&self.branch)?;
-        admit_changes(cx, &self.changes)?;
         let repo_id = cx.target().id.clone();
+        for change in self.changes.iter().filter(|_| !self.separate) {
+            let held = cx.tx.get::<u64>(PROPOSED, &proposed_place(&repo_id, &branch, change))?;
+            let Some(number) = held else { continue };
+            let other = load_review(cx.tx, &repo_id, number)?;
+            if other.state == ReviewState::Open && other.author == cx.actor() && other.branch == branch {
+                return Err(PlatformError::Conflict(format!(
+                    "your review {number} already has some of these changes; upload a new version with \
+                     'propose --review {number}', or open another with '--separate'"
+                )));
+            }
+        }
+        admit_changes(cx, &self.changes)?;
         let review = Review {
             number: next_number(cx.tx, &repo_id, "review")?,
             title: self.title.clone(),
@@ -433,9 +478,40 @@ impl Run for UpdateReview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeighedVerdict {
+    #[serde(flatten)]
+    pub verdict: Verdict,
+    pub does_not_count: Option<String>,
+}
+
+fn weigh<O>(cx: &mut Cx<'_, O>, review: &Review, given: Vec<Verdict>) -> Result<Vec<WeighedVerdict>, PlatformError>
+where
+    O: crate::operation::Operation<Scope = oaktree_auth::RepoRef>,
+{
+    if given.is_empty() {
+        return Ok(Vec::new());
+    }
+    let repo_id = cx.target().id.clone();
+    let changes = &review.latest()?.changes;
+    let stack: Vec<Changeset> =
+        changes.iter().map(|id| cx.service.cas().get_changeset(id)).collect::<Result<_, _>>()?;
+    let repo = require_repo(cx.tx, &repo_id)?;
+    let scales = Scales::new(cx.tx, repo, review, &stack)?;
+    given
+        .into_iter()
+        .map(|verdict| {
+            Ok(WeighedVerdict {
+                does_not_count: scales.why_not(cx.tx, &verdict)?,
+                verdict,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewDetail {
     pub review: Review,
-    pub verdicts: Vec<Verdict>,
+    pub verdicts: Vec<WeighedVerdict>,
     pub checks: Vec<Check>,
     pub open_comments: usize,
     pub queue: Option<QueueEntry>,
@@ -452,8 +528,9 @@ impl Run for GetReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ReviewDetail, PlatformError> {
         let repo_id = cx.target().id.clone();
         let review = load_review(cx.tx, &repo_id, self.number)?;
+        let given = verdicts(cx.tx, &repo_id, self.number)?;
         Ok(ReviewDetail {
-            verdicts: verdicts(cx.tx, &repo_id, self.number)?,
+            verdicts: weigh(cx, &review, given)?,
             checks: checks_of(cx.tx, &repo_id, &review.head()?)?,
             open_comments: open_comments(cx.tx, &repo_id, self.number)?,
             queue: queue_entry(cx.tx, &repo_id, self.number)?,
@@ -691,11 +768,11 @@ operation! {
         #[serde(default)]
         signature: Option<HybridSignature>,
     }
-    repo Approve => Verdict
+    repo Approve => WeighedVerdict
 }
 
 impl Run for GiveVerdict {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Verdict, PlatformError> {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<WeighedVerdict, PlatformError> {
         check_body(&self.note)?;
         let repo_id = cx.target().id.clone();
         let repo = require_repo(cx.tx, &repo_id)?;
@@ -747,7 +824,9 @@ impl Run for GiveVerdict {
             "review.verdict",
             json!({ "number": self.number, "verdict": verdict.kind, "head": self.head }),
         )?;
-        Ok(verdict)
+        weigh(cx, &review, vec![verdict])?
+            .pop()
+            .ok_or_else(|| PlatformError::NotFound("the verdict".to_string()))
     }
 }
 

@@ -32,6 +32,8 @@ pub struct Check {
     pub name: String,
     pub state: CheckState,
     pub run: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
     pub at_ns: i64,
 }
 

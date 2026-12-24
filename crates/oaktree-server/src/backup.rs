@@ -25,8 +25,8 @@ const NAME: &str = "%Y%m%dT%H%M%SZ";
 const DAY: i64 = 24 * 3600;
 const TURN_SPACE: &str = "sys.storage";
 const TURN: &str = "backup_turn";
-const TURN_NS: i64 = 600_000_000_000;
-const RENEW_EVERY: Duration = Duration::from_secs(60);
+const TURN_NS: i64 = 180_000_000_000;
+const RENEW_EVERY: Duration = Duration::from_secs(20);
 const LEFT_BEHIND: [&str; 2] = ["sys.cluster", "sys.storage"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

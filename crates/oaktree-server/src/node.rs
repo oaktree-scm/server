@@ -28,6 +28,8 @@ use tokio::task::JoinSet;
 
 const LOOK_FOR_NEW_KEYS: Duration = Duration::from_secs(10);
 const TURN_CHECK: Duration = Duration::from_secs(5);
+const FIRST_RETRY: Duration = Duration::from_secs(10);
+const LONGEST_RETRY: Duration = Duration::from_secs(600);
 const OPERATOR_CODE: &str = "operator.code";
 
 pub struct Node {
@@ -138,6 +140,7 @@ pub fn back_up_once(
 
 async fn back_up(app: Arc<App>, settings: Backups, root: Arc<RootKey>) {
     let every = Duration::from_secs(u64::from(settings.every_minutes.max(1)) * 60);
+    let mut again = FIRST_RETRY;
     loop {
         if !app.does_shared_work() {
             tokio::time::sleep(TURN_CHECK).await;
@@ -156,11 +159,15 @@ async fn back_up(app: Arc<App>, settings: Backups, root: Arc<RootKey>) {
             Ok(Ok((name, saved, pruned))) => {
                 app.backed_up_at.store(now_ns(), Ordering::Relaxed);
                 tracing::info!(name, ?saved, pruned, "took a backup");
+                again = FIRST_RETRY;
+                tokio::time::sleep(every).await;
+                continue;
             }
             Ok(Err(error)) => tracing::error!(%error, "a backup failed"),
             Err(error) => tracing::error!(%error, "a backup crashed"),
         }
-        tokio::time::sleep(every).await;
+        tokio::time::sleep(again.min(every)).await;
+        again = (again * 2).min(LONGEST_RETRY);
     }
 }
 

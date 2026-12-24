@@ -222,6 +222,7 @@ impl Scheduler<'_> {
                     name: PROJECT_FILE.to_string(),
                     state: CheckState::Failed,
                     run: 0,
+                    reason: Some(reason.clone()),
                     at_ns: start.now_ns,
                 };
                 record_check(self.tx, &start.repo.id, &start.change, &check)?;
@@ -276,7 +277,7 @@ impl Scheduler<'_> {
             name: pipeline.to_string(),
             state,
             run,
-            at_ns: start.now_ns,
+            reason: None,            at_ns: start.now_ns,
         };
         record_check(self.tx, &start.repo.id, &start.change, &check)
     }
@@ -390,7 +391,7 @@ impl Scheduler<'_> {
                 name: run.pipeline.clone(),
                 state: run.state,
                 run: run.number,
-                at_ns: now_ns,
+                reason: None,                at_ns: now_ns,
             };
             record_check(self.tx, &repo.id, &run.change, &check)?;
         }

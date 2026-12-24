@@ -212,14 +212,17 @@ pub struct WhoAmI {
 impl Run for ShowAccount {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<WhoAmI, PlatformError> {
         let claims = &cx.permit.token().claims;
+        let account = own_account(cx.tx, &claims.subject).ok();
+        let runs_it = account.as_ref().is_some_and(|account| account.platform_admin);
+        let hidden = if runs_it { Permissions::NONE } else { Permissions::PLATFORM };
         Ok(WhoAmI {
             actor: claims.actor.clone(),
             sponsor: claims.subject.key(),
             is_person: cx.permit.is_person(),
-            permissions: claims.limits.permissions,
+            permissions: claims.limits.permissions.without(hidden),
             write_paths: claims.limits.write_paths.clone(),
             expires_at_ns: claims.expires_at_ns,
-            account: own_account(cx.tx, &claims.subject).ok().map(Into::into),
+            account: account.map(Into::into),
         })
     }
 }
@@ -757,7 +760,9 @@ public_operation! {
             None if cx.service.settings().open_sign_up => false,
             None => {
                 return Err(PlatformError::Blocked(
-                    "you need an invitation code to open an account here".to_string(),
+                    "you need an invitation code to open an account here; ask whoever runs this server, \
+                     and give it as 'code'"
+                        .to_string(),
                 ));
             }
         };

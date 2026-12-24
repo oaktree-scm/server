@@ -572,7 +572,9 @@ pub fn add_text_argument(
     let mut types = Vec::new();
     accepted_types(schema, field, &mut types);
     if types.contains(&"array") {
-        let items = if text.trim_start().starts_with('[') {
+        let items = if text.trim() == "none" {
+            Vec::new()
+        } else if text.trim_start().starts_with('[') {
             serde_json::from_str(text).map_err(|e| refuse(e.to_string()))?
         } else {
             text.split(',')
