@@ -41,8 +41,8 @@ fn read_file(world: &World, who: &Person, repo: &str) -> Any<Value> {
 
 fn run_everything(world: &World) -> TestResult {
     for pace in Pace::ALL {
-        for done in world.service.maintain(pace, world.now()) {
-            done.result.map_err(|e| format!("{}: {e}", done.chore))?;
+        for chore in CHORES.iter().filter(|chore| chore.pace == pace) {
+            (chore.work)(&world.service, world.now()).map_err(|e| format!("{}: {e}", chore.name))?;
         }
     }
     Ok(())

@@ -137,6 +137,7 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         Entry::of::<secrets::ListOrgSecrets>(),
         Entry::of::<secrets::DeleteOrgSecret>(),
         Entry::of::<secrets::CallWithSecret>(),
+        Entry::public::<webhooks::CheckDelivery>(),
         Entry::of::<webhooks::SetWebhook>(),
         Entry::of::<webhooks::ListWebhooks>(),
         Entry::of::<webhooks::RemoveWebhook>(),

@@ -78,6 +78,11 @@ fn of_this_server(app: &App) -> Vec<Measure> {
             "Unreadable parts of the object files found at the last start",
             count(cas.recovery_report().damaged_ranges.len()),
         ),
+        gauge(
+            "oak_branches_landing",
+            "Branches that changes are landing on right now",
+            count(app.service.landing().active_branch_queues()),
+        ),
     ];
     if let Ok(free) = free_space(&app.config.data_dir) {
         all.push(free_measure(count(free)));

@@ -1,7 +1,6 @@
 mod support;
 
 use oaktree_platform::egress::{Egress, Inbound, Outbound};
-use oaktree_platform::webhooks::verify_delivery;
 use oaktree_platform::{ErrorKind, Settings};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -123,12 +122,28 @@ fn webhooks_are_signed_retried_and_can_be_sent_again() -> TestResult {
         found.map(|(_, value)| value.clone()).unwrap_or_default()
     };
     assert_eq!(header("oak-event"), "change.landed");
-    let key = world.service.keys().public_key();
-    let when = header("oak-timestamp").parse()?;
-    let (delivery, signature) = (header("oak-delivery"), header("oak-signature"));
-    verify_delivery(&key, when, &delivery, &sent.body, &signature)?;
-    assert!(verify_delivery(&key, when + 1, &delivery, &sent.body, &signature).is_err());
-    assert!(verify_delivery(&key, when, &delivery, b"{}", &signature).is_err());
+    let got = serde_json::Map::from_iter([
+        ("delivery".to_string(), json!(header("oak-delivery"))),
+        ("timestamp".to_string(), json!(header("oak-timestamp"))),
+        ("signature".to_string(), json!(header("oak-signature"))),
+        ("body".to_string(), json!(String::from_utf8(sent.body)?)),
+    ]);
+    let check = |field: &str, value: &str| {
+        let mut asked = got.clone();
+        if !field.is_empty() {
+            asked.insert(field.to_string(), json!(value));
+        }
+        world.call_public("webhook.check", asked)
+    };
+    let genuine = check("", "")?;
+    assert_eq!(genuine["is_genuine"], true);
+    assert!((600..660).contains(&genuine["seconds_ago"].as_i64().unwrap_or_default()));
+    for (field, value) in
+        [("delivery", "1-1000"), ("timestamp", "1"), ("signature", "AAAA"), ("body", "{}")]
+    {
+        assert_eq!(check(field, value)?["is_genuine"], false, "{field}");
+    }
+    assert!(check("timestamp", "yesterday").is_err());
 
     let list = at(json!({ "id": hook["id"] }));
     let page = world.call(ana, "webhook.deliveries", list)?;

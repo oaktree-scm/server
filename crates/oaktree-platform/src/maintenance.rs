@@ -99,24 +99,7 @@ pub const CHORES: [Chore; 20] = [
     }),
 ];
 
-#[derive(Debug)]
-pub struct Done {
-    pub chore: &'static str,
-    pub result: Result<usize, PlatformError>,
-}
-
 impl PlatformService {
-    pub fn maintain(&self, pace: Pace, now_ns: i64) -> Vec<Done> {
-        CHORES
-            .iter()
-            .filter(|chore| chore.pace == pace)
-            .map(|chore| Done {
-                chore: chore.name,
-                result: (chore.work)(self, now_ns),
-            })
-            .collect()
-    }
-
     fn rewrap_all_secrets(&self, _now_ns: i64) -> Result<usize, PlatformError> {
         let mut total = 0;
         let mut after: Option<String> = None;

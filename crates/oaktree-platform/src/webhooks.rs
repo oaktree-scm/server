@@ -2,11 +2,11 @@ use crate::egress::Outbound;
 use crate::issues::next_number;
 use crate::operation::{Cx, Page, Run, emit_as, list_page};
 use crate::pipeline_spec::check_patterns;
-use crate::{PlatformError, PlatformService, operation};
+use crate::{PlatformError, PlatformService, operation, public_operation};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oaktree_auth::Ttl;
-use oaktree_crypto::{HashDomain, HybridPublicKey, HybridSignature, hash_domain};
+use oaktree_crypto::{HashDomain, HybridSignature, hash_domain};
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ const DELIVERIES: &str = "repo.webhook_deliveries";
 const LISTENERS: &str = "sys.webhook_listeners";
 const NEWS: &str = "log.webhook_news";
 pub const DUE: &str = "sys.webhook_due";
-pub const WEBHOOK_DELIVERY: &[u8] = b"oaktree.webhook.delivery.v1";
+const WEBHOOK_DELIVERY: &[u8] = b"oaktree.webhook.delivery.v1";
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAIM: Ttl = Ttl::seconds(60);
 const KEEP: Ttl = Ttl::days(14);
@@ -130,7 +130,7 @@ fn backoff(attempts: u32) -> Ttl {
     Ttl::seconds(30u32.saturating_mul(1 << attempts.min(9)).min(4 * 3600))
 }
 
-pub fn delivery_message(timestamp_ns: i64, delivery: &str, body: &[u8]) -> Vec<u8> {
+fn delivery_message(timestamp_ns: i64, delivery: &str, body: &[u8]) -> Vec<u8> {
     let digest = hash_domain(HashDomain::Webhook, body);
     let mut message = timestamp_ns.to_le_bytes().to_vec();
     message.extend_from_slice(delivery.as_bytes());
@@ -139,18 +139,43 @@ pub fn delivery_message(timestamp_ns: i64, delivery: &str, body: &[u8]) -> Vec<u
     message
 }
 
-pub fn verify_delivery(
-    key: &HybridPublicKey,
-    timestamp_ns: i64,
-    delivery: &str,
-    body: &[u8],
-    signature: &str,
-) -> Result<(), PlatformError> {
-    let unreadable = || PlatformError::Validation("the signature is unreadable".to_string());
-    let raw = URL_SAFE_NO_PAD.decode(signature).map_err(|_| unreadable())?;
-    let signature: HybridSignature = serde_json::from_slice(&raw).map_err(|_| unreadable())?;
-    let message = delivery_message(timestamp_ns, delivery, body);
-    Ok(key.verify(WEBHOOK_DELIVERY, &message, &signature)?)
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Checked {
+    #[schemars(description = "Whether this server sent exactly this")]
+    pub is_genuine: bool,
+    #[schemars(description = "Refuse what is older than a few minutes; it may be a repeat")]
+    pub seconds_ago: i64,
+}
+
+public_operation! {
+    "webhook.check" Post "/v1/webhooks/check"
+    "Ask whether this server sent a delivery that you received"
+    struct CheckDelivery {
+        #[schemars(description = "The header oak-delivery")]
+        delivery: String,
+        #[schemars(description = "The header oak-timestamp")]
+        timestamp: String,
+        #[schemars(description = "The header oak-signature")]
+        signature: String,
+        #[schemars(description = "The body, exactly as it came")]
+        body: String,
+    }
+    => Checked, |input, cx| {
+        let sent_ns: i64 = input.timestamp.parse().map_err(|_| {
+            PlatformError::Validation("the timestamp is not a number".to_string())
+        })?;
+        let raw = URL_SAFE_NO_PAD.decode(&input.signature).unwrap_or_default();
+        let signature = serde_json::from_slice::<HybridSignature>(&raw).ok();
+        let message = delivery_message(sent_ns, &input.delivery, input.body.as_bytes());
+        let is_genuine = signature.is_some_and(|signature| {
+            let key = cx.service.keys().public_key_by_id(&signature.key_id);
+            key.is_some_and(|key| key.verify(WEBHOOK_DELIVERY, &message, &signature).is_ok())
+        });
+        Ok(Checked {
+            is_genuine,
+            seconds_ago: cx.now_ns.saturating_sub(sent_ns) / 1_000_000_000,
+        })
+    }
 }
 
 struct Claimed {
