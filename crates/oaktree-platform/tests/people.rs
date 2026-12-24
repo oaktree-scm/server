@@ -22,6 +22,7 @@ fn text(value: &Value) -> &str {
 fn a_name_can_change_but_not_into_something_misleading() -> TestResult {
     let world = World::new()?;
     let (olga, ana, ben) = (world.admin("olga")?, world.person("ana")?, world.person("ben")?);
+    world.call(&ana, "account.update", json!({ "display_name": "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}" }))?;
     world.call(&ana, "account.update", json!({ "display_name": "Ana Ruiz" }))?;
     let seen = world.call(&ben, "account.get", json!({ "account": "ana" }))?;
     assert_eq!((&seen["id"], &seen["display_name"]), (&json!("ana"), &json!("Ana Ruiz")));

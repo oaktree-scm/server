@@ -3,7 +3,7 @@ use crate::operation::{Cx, Page, Run, list_page};
 use crate::reviews::load_review;
 use crate::{PlatformError, operation};
 use oaktree_auth::{Permissions, active_account};
-use oaktree_core::{contains_forbidden_singleline_char, validate_clean_text};
+use oaktree_core::validate_clean_text;
 use oaktree_crypto::ObjectId;
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
@@ -70,7 +70,7 @@ pub fn check_title(title: &str) -> Result<(), PlatformError> {
         return Err(PlatformError::Validation("a title is needed".to_string()));
     }
     validate_clean_text(title, LONGEST_TITLE)?;
-    if contains_forbidden_singleline_char(title) {
+    if title.contains(['\n', '\r', '\t']) {
         return Err(PlatformError::Validation("a title is one line".to_string()));
     }
     Ok(())

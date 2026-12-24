@@ -1,11 +1,12 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use oaktree_client::Transport;
-use oaktree_server::backing::{found_cluster, root_key};
+use oaktree_server::backing::root_key;
 use oaktree_server::backup::{open_vault, over, read_point, restore_backup};
-use oaktree_server::config::{Backups, Clustered, Config};
+use oaktree_server::config::{Backups, Config};
 use oaktree_server::node::back_up_once;
 use oaktree_testing::bucket::{FakeBucket, bucketed, real_bucket};
 use oaktree_testing::safekeeping::backups_to;
+use oaktree_testing::together::founded;
 use oaktree_testing::{Any, Bench, Person, Server, free_address};
 use oaktree_storage::{ObjectKind, RawCasWireFrame};
 use serde_json::json;
@@ -31,19 +32,7 @@ async fn check(server: &Server, who: &Person, files: &[(&str, bool)], issues: us
 }
 
 async fn there_and_back(settings: Backups, is_clustered: bool) -> Any<()> {
-    let mut server = Server::start().await?;
-    if is_clustered {
-        let (dir, mut config) = server.stop().await;
-        config.cluster = Some(Clustered {
-            listen: free_address()?,
-            advertise: None,
-            join: Vec::new(),
-            shards: 4,
-            copies: 3,
-        });
-        found_cluster(&config).await?;
-        server = Server::open_in(dir, config).await?;
-    }
+    let server = if is_clustered { founded().await? } else { Server::start().await? };
     let ana = server.person("ana").await?;
     ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
     let bench = Bench::default();

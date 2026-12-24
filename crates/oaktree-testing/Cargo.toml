@@ -14,6 +14,7 @@ chrono = { workspace = true }
 http = { workspace = true }
 tokio = { workspace = true }
 oaktree-client = { path = "../oaktree-client" }
+oaktree-cluster = { path = "../oaktree-cluster" }
 oaktree-core = { path = "../oaktree-core" }
 oaktree-crypto = { path = "../oaktree-crypto" }
 oaktree-server = { path = "../oaktree-server" }
@@ -27,5 +28,4 @@ rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }
 
 [dev-dependencies]
-oaktree-cluster = { path = "../oaktree-cluster" }
 oaktree-workspace = { path = "../oaktree-workspace" }

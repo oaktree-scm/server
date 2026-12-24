@@ -5,7 +5,7 @@ use oaktree_auth::{
     AuthError, CapabilityToken, Directory, Grant, Identity, OrgName, OrgRef, Permissions, RepoName, RepoRef,
     Subject, load_account, load_installation, load_policy,
 };
-use oaktree_core::{RepoPath, contains_forbidden_singleline_char, validate_clean_text};
+use oaktree_core::{RepoPath, has_hidden_chars, validate_clean_text};
 use oaktree_storage::Transaction;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -26,7 +26,7 @@ pub struct NameEntry {
 }
 
 pub fn check_shown_name(name: &str) -> Result<(), PlatformError> {
-    let is_plain = !contains_forbidden_singleline_char(name) && !name.trim().is_empty();
+    let is_plain = !has_hidden_chars(name) && !name.trim().is_empty();
     if is_plain && name.len() <= LONGEST_SHOWN_NAME {
         return Ok(());
     }

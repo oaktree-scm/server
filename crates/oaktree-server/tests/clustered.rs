@@ -1,13 +1,13 @@
-use oaktree_client::Transport;
-use oaktree_server::backing::{cluster_operator, found_cluster, move_to_bucket};
-use oaktree_server::config::{Clustered, Config};
+use oaktree_server::backing::{found_cluster, move_to_bucket};
+use oaktree_server::config::Config;
 use oaktree_platform::PlatformError;
 use oaktree_server::bucket::Tidied;
 use oaktree_server::now_ns;
 use oaktree_storage::placement::SHARED;
 use oaktree_storage::{Copies, ObjectKind, RawCasWireFrame, StorageError};
 use oaktree_testing::bucket::{FakeBucket, bucketed, real_bucket};
-use oaktree_testing::{Any, Bench, Person, Server, free_address};
+use oaktree_testing::together::{at, clustered, founded, join, settle};
+use oaktree_testing::{Any, Bench, Person, Server};
 use serde_json::{Value, json};
 use oaktree_crypto::ObjectId;
 use std::collections::{HashMap, HashSet};
@@ -15,60 +15,9 @@ use std::time::{Duration, Instant};
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
-fn clustered(join: &[&Server]) -> Any<Clustered> {
-    let addresses = join.iter().filter_map(|server| {
-        Some(server.node.app.config.cluster.as_ref()?.listen.to_string())
-    });
-    Ok(Clustered {
-        listen: free_address()?,
-        advertise: None,
-        join: addresses.collect(),
-        shards: 4,
-        copies: 3,
-    })
-}
-
-async fn join(first: &Server) -> Any<Server> {
-    let cluster = clustered(&[first])?;
-    let config = &first.node.app.config;
-    let (public_url, root) = (config.public_url.clone(), config.data_dir.join("root.key"));
-    Server::start_with(move |config| {
-        config.cluster = Some(cluster);
-        config.public_url = public_url;
-        config.root_key_file = Some(root);
-    })
-    .await
-}
-
-fn at(server: &Server, who: &Person) -> Any<Person> {
-    Ok(Person {
-        name: who.name.clone(),
-        key: who.key.clone(),
-        client: server.client(&who.name, &who.key, Transport::Http2)?,
-    })
-}
-
 async fn read(who: &Person, path: &str) -> Any<Value> {
     let input = json!({ "org": "ana", "repo": "app", "revision": "main", "path": path });
     Ok(who.ask("file.read", input).await?["text"].clone())
-}
-
-async fn settle(server: &Server, nodes: usize) -> Any<()> {
-    let operator = cluster_operator(&server.node.app.config)?;
-    let started = Instant::now();
-    loop {
-        let status = operator.status().await?;
-        let is_ready = |node: &oaktree_cluster::placement::NodeRecord| {
-            !node.leaving && node.settled == status.epoch
-        };
-        if status.nodes.len() == nodes && status.nodes.iter().all(is_ready) {
-            return Ok(());
-        }
-        if started.elapsed() > Duration::from_secs(60) {
-            return Err(format!("the cluster did not settle: {status:?}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -122,10 +71,7 @@ async fn a_single_server_grows_into_a_cluster_and_survives_losing_a_node() -> An
 #[tokio::test(flavor = "multi_thread")]
 async fn no_machine_holds_a_full_copy() -> Any<()> {
     const COPIES: usize = 3;
-    let (dir, mut config) = Server::start().await?.stop().await;
-    config.cluster = Some(clustered(&[])?);
-    found_cluster(&config).await?;
-    let mut servers = vec![Server::open_in(dir, config).await?];
+    let mut servers = vec![founded().await?];
     for _ in 1..5 {
         servers.push(join(&servers[0]).await?);
         settle(&servers[0], servers.len()).await?;
@@ -250,10 +196,7 @@ async fn contents_live_in_a_bucket_and_unused_ones_are_removed_carefully() -> An
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_one_server_accepted_every_server_knows_at_once() -> Any<()> {
-    let (dir, mut config) = Server::start().await?.stop().await;
-    config.cluster = Some(clustered(&[])?);
-    found_cluster(&config).await?;
-    let first = Server::open_in(dir, config).await?;
+    let first = founded().await?;
     let ana = first.person("ana").await?;
     let ben = first.person("ben").await?;
     ana.ask("repo.create", json!({ "org": "ana", "name": "app", "visibility": "private" })).await?;

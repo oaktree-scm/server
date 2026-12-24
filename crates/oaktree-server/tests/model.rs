@@ -1,13 +1,16 @@
 use http::StatusCode;
-use oaktree_client::{ClientError, Transport, now_ns};
+use oaktree_client::{ClientError, now_ns};
 use oaktree_crypto::ObjectId;
 use oaktree_platform::maintenance::CHORES;
+use oaktree_server::config::Config;
 use oaktree_testing::disk::{Dice, seed};
 use oaktree_testing::safekeeping::backups_to;
+use oaktree_testing::together::{at, founded, join, settle};
 use oaktree_testing::{Any, Bench, Person, Server};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 const PEOPLE: [&str; 5] = ["ana", "ben", "cho", "dia", "eli"];
@@ -18,8 +21,8 @@ const TRIAGE: usize = 2;
 const WRITE: usize = 3;
 const MAINTAIN: usize = 4;
 const OWN: usize = 5;
-const STEPS: usize = 1500;
-const CHECK_EVERY: usize = 150;
+const CHECKS: usize = 10;
+const BACKUP_LAST: &str = "restored from the cluster";
 
 type Files = BTreeMap<String, String>;
 
@@ -64,8 +67,10 @@ enum Fate {
 }
 
 struct Trial {
-    server: Server,
-    people: Vec<Person>,
+    servers: Vec<Server>,
+    away: Option<(tempfile::TempDir, Config)>,
+    people: Vec<Vec<Person>>,
+    turn: AtomicUsize,
     model: Model,
     dice: Dice,
     bench: Bench,
@@ -157,18 +162,19 @@ fn landed_id(answer: &Value) -> Any<ObjectId> {
 }
 
 impl Trial {
-    async fn open(seed: u64) -> Any<Self> {
-        let server = Server::start().await?;
+    async fn open(servers: Vec<Server>, seed: u64) -> Any<Self> {
         let mut people = Vec::new();
         for name in PEOPLE {
-            people.push(server.person(name).await?);
+            people.push(servers[0].person(name).await?);
         }
         for (org, slug) in ORGS.iter().enumerate() {
             people[org].ask("org.create", json!({ "slug": slug })).await?;
         }
-        Ok(Self {
-            server,
-            people,
+        let mut trial = Self {
+            servers,
+            away: None,
+            people: vec![people],
+            turn: AtomicUsize::new(0),
             model: Model {
                 members: [BTreeMap::from([(0, OWN)]), BTreeMap::from([(1, OWN)])],
                 repos: Vec::new(),
@@ -177,14 +183,20 @@ impl Trial {
             dice: Dice::new(seed),
             bench: Bench::default(),
             done: BTreeMap::new(),
-        })
+        };
+        trial.renew()?;
+        Ok(trial)
     }
 
     fn renew(&mut self) -> Any<()> {
-        for person in &mut self.people {
-            person.client = self.server.client(&person.name, &person.key, Transport::Http2)?;
-        }
+        let everywhere = |server| self.people[0].iter().map(|who| at(server, who)).collect();
+        self.people = self.servers.iter().map(everywhere).collect::<Any<_>>()?;
         Ok(())
+    }
+
+    fn person(&self, who: usize) -> &Person {
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+        &self.people[turn % self.people.len()][who]
     }
 
     async fn ask(&self, who: usize, name: &str, repo: usize, extra: Value) -> Result<Value, ClientError> {
@@ -193,7 +205,7 @@ impl Trial {
         if let (Value::Object(input), Value::Object(extra)) = (&mut input, extra) {
             input.extend(extra);
         }
-        self.people[who].ask(name, input).await
+        self.person(who).ask(name, input).await
     }
 
     async fn step(&mut self, step: usize) -> Any<()> {
@@ -229,7 +241,7 @@ impl Trial {
         let name = self.model.new_name("r");
         let visibility = ["public", "internal", "private"][self.dice.below(3)];
         let input = json!({ "org": ORGS[org], "name": name, "visibility": visibility });
-        let answer = self.people[who].ask("repo.create", input).await;
+        let answer = self.person(who).ask("repo.create", input).await;
         if is_as_expected("repo.create", &answer, self.model.may_in(who, org, MAINTAIN))? {
             self.model.repos.push(Repo {
                 id: answer?["id"].as_str().ok_or("no id")?.to_string(),
@@ -263,7 +275,7 @@ impl Trial {
                     Some(_) => Fate::Fine,
                 };
             }
-            let answer = self.people[who].ask("member.remove", place).await;
+            let answer = self.person(who).ask("member.remove", place).await;
             if is_as_expected("member.remove", &answer, fate)? {
                 self.model.members[org].remove(&whom);
             }
@@ -274,11 +286,11 @@ impl Trial {
         }
         let mut input = place;
         input["role"] = json!(LEVELS[level - 1]);
-        let answer = self.people[who].ask("member.set", input).await;
+        let answer = self.person(who).ask("member.set", input).await;
         if is_as_expected("member.set", &answer, fate)? {
             if held.is_none() {
                 let from = json!({ "from": ORGS[org] });
-                self.people[whom].ask("invitation.answer", from).await?;
+                self.person(whom).ask("invitation.answer", from).await?;
             }
             self.model.members[org].insert(whom, level);
         }
@@ -308,7 +320,7 @@ impl Trial {
                 if is_as_expected(&format!("{told}: rename"), &answer, fate)? {
                     let old = std::mem::replace(&mut self.model.repos[at].name, name);
                     let place = json!({ "org": ORGS[self.model.repos[at].org], "repo": old });
-                    let found = self.people[who].ask("repo.get", place).await?;
+                    let found = self.person(who).ask("repo.get", place).await?;
                     assert_eq!(found["id"], json!(self.model.repos[at].id), "{told}: old name");
                 }
             }
@@ -350,7 +362,7 @@ impl Trial {
         let repo = &self.model.repos[at];
         let fate = self.model.may_in(who, repo.org, MAINTAIN);
         let input = json!({ "org": ORGS[repo.org], "repo_id": repo.id });
-        let answer = self.people[who].ask("repo.restore", input).await;
+        let answer = self.person(who).ask("repo.restore", input).await;
         if is_as_expected(&format!("{told}: restore"), &answer, fate)? {
             self.model.repos[at].is_deleted = false;
         }
@@ -417,7 +429,7 @@ impl Trial {
         let fate = self.model.may(who, &self.model.repos[at], WRITE);
         let files: Vec<(&str, Option<&[u8]>)> =
             edits.iter().map(|(path, text)| (path.as_str(), text.as_ref().map(String::as_bytes))).collect();
-        let person = &self.people[who];
+        let person = self.person(who);
         self.bench.know(base.id, self.depth_of(at, base.id));
         let made = self.bench.change(&person.name, &person.key, Some(base.id), &files, &told)?;
         let repo = &self.model.repos[at];
@@ -575,16 +587,21 @@ impl Trial {
     }
 
     async fn shake(&mut self) -> Any<()> {
-        let kind = self.dice.below(4);
+        if self.servers.len() + usize::from(self.away.is_some()) > 1 && self.dice.below(2) == 0 {
+            self.count("nodes gone or back");
+            return self.change_nodes().await;
+        }
+        let kind = self.dice.below(if self.servers.len() == 1 && self.away.is_none() { 4 } else { 2 });
         self.count(["collections", "chores", "restarts", "restores"][kind]);
+        let which = self.dice.below(self.servers.len());
         match kind {
             0 => {
-                let service = Arc::clone(&self.server.node.app.service);
+                let service = Arc::clone(&self.servers[which].node.app.service);
                 let work = move || service.remove_unused_objects(Duration::ZERO).map(drop);
                 tokio::task::spawn_blocking(work).await??;
             }
             1 => {
-                let service = Arc::clone(&self.server.node.app.service);
+                let service = Arc::clone(&self.servers[which].node.app.service);
                 let work = move || CHORES.iter().try_for_each(|chore| (chore.work)(&service, now_ns()).map(drop));
                 tokio::task::spawn_blocking(work).await??;
             }
@@ -594,19 +611,33 @@ impl Trial {
         Ok(())
     }
 
+    async fn change_nodes(&mut self) -> Any<()> {
+        match self.away.take() {
+            Some((dir, config)) => self.servers.push(Server::open_in(dir, config).await?),
+            None => {
+                let which = self.dice.below(self.servers.len());
+                self.away = Some(self.servers.remove(which).stop().await);
+            }
+        }
+        self.renew()
+    }
+
     async fn replace_server(&mut self, from_backup: bool) -> Any<()> {
+        let server = self.servers.pop().ok_or("no server")?;
         let next = if from_backup {
             let place = tempfile::tempdir()?;
             let rules = backups_to(Some(place.path()), None);
-            self.server.back_up(&rules).await?;
-            self.server.restored(&rules, None).await?
+            server.back_up(&rules).await?;
+            let next = server.restored(&rules, None).await?;
+            self.servers.push(server);
+            for server in self.servers.drain(..) {
+                server.stop().await;
+            }
+            next
         } else {
-            let address = self.server.node.app.config.clone();
-            let empty = Server::start().await?;
-            let (dir, _) = std::mem::replace(&mut self.server, empty).stop().await;
-            Server::open_in(dir, address).await?
+            server.restart().await?
         };
-        std::mem::replace(&mut self.server, next).stop().await;
+        self.servers.push(next);
         self.renew()
     }
 
@@ -700,21 +731,42 @@ impl Trial {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn random_work_by_many_people_always_matches_a_simple_model() -> Any<()> {
-    let mut trial = Trial::open(seed()).await?;
-    for step in 1..=STEPS {
+async fn run(servers: Vec<Server>, steps: usize, needed: &[&str]) -> Any<()> {
+    let mut trial = Trial::open(servers, seed()).await?;
+    for step in 1..=steps {
         trial.step(step).await?;
-        if step % CHECK_EVERY == 0 {
+        if step % (steps / CHECKS) == 0 {
             trial.check().await.map_err(|e| format!("after step {step}: {e}"))?;
         }
+    }
+    if needed.contains(&BACKUP_LAST) {
+        trial.count(BACKUP_LAST);
+        trial.replace_server(true).await?;
+        trial.check().await.map_err(|e| format!("from the backup: {e}"))?;
     }
     let commits: usize = trial.model.repos.iter().map(|repo| repo.commits.len()).sum();
     let issues: usize = trial.model.repos.iter().map(|repo| repo.issues.len()).sum();
     println!("{} repositories, {commits} changes, {issues} issues, {:?}", trial.model.repos.len(), trial.done);
-    for what in ["late landings", "conflicts", "reverts", "collections", "chores", "restarts", "restores"] {
+    for what in ["late landings", "conflicts", "reverts"].iter().chain(needed) {
         assert!(trial.done.contains_key(what), "no {what}");
     }
-    trial.server.stop().await;
+    for server in trial.servers {
+        server.stop().await;
+    }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn random_work_by_many_people_always_matches_a_simple_model() -> Any<()> {
+    let needed = ["collections", "chores", "restarts", "restores"];
+    run(vec![Server::start().await?], 1500, &needed).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn random_work_through_any_node_always_matches_a_simple_model() -> Any<()> {
+    let first = founded().await?;
+    let others = [join(&first).await?, join(&first).await?];
+    settle(&first, 3).await?;
+    let servers = std::iter::once(first).chain(others).collect();
+    run(servers, 800, &["collections", "nodes gone or back", BACKUP_LAST]).await
 }

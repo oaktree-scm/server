@@ -18,6 +18,7 @@ pub mod disk;
 pub mod processes;
 pub mod provider;
 pub mod safekeeping;
+pub mod together;
 pub mod scrape;
 pub mod workload;
 
