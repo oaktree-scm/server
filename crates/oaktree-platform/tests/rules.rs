@@ -1,6 +1,6 @@
 mod support;
 
-use oaktree_crypto::HybridKeypair;
+use oaktree_crypto::{HybridKeypair, ObjectId};
 use oaktree_platform::ErrorKind;
 use oaktree_platform::operation::Options;
 use serde_json::{Value, json};
@@ -289,5 +289,71 @@ fn a_broken_pipeline_file_says_what_is_wrong_with_it() -> TestResult {
     let shown = world.call(&ana, "review.get", at(json!({ "number": 1 })))?;
     let reason = shown["checks"][0]["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("what"), "{shown}");
+    Ok(())
+}
+
+#[test]
+fn a_merge_answers_only_for_what_it_changes_itself() -> TestResult {
+    let (world, ana, ben) = shared()?;
+    let land = |who: &Person, changes: &[ObjectId]| {
+        world.call(who, "change.land", at(json!({ "branch": "main", "changes": changes })))
+    };
+    let base = world.change(&ana, "ana", "app", None, &[("core/a", Some("0\n")), ("b", Some("0\n"))])?;
+    land(&ana, &[base])?;
+    let mine = world.change(&ben, "ana", "app", [base], &[("b", Some("mine\n"))])?;
+    let tip = world.change(&ana, "ana", "app", [base], &[("core/a", Some("tip\n"))])?;
+    land(&ana, &[tip])?;
+    let rule = json!({ "path": "core", "approvers": ["ana"], "needed": 1 });
+    world.call(&ana, "repo.set_policy", at(json!({ "policy": { "path_approvals": [rule] } })))?;
+
+    let sly = world.change(&ben, "ana", "app", [mine, tip], &[("core/a", Some("sly\n"))])?;
+    assert_eq!(kind_of(land(&ben, &[mine, sly])), Some(ErrorKind::Forbidden));
+    let quiet = world.change(&ben, "ana", "app", [mine, tip], &[])?;
+    let refused = land(&ben, &[mine, quiet])?;
+    assert_eq!(refused["status"], "conflicted", "{refused}");
+    let merge = world.change(&ben, "ana", "app", [mine, tip], &[("core/a", Some("tip\n"))])?;
+    let review = at(json!({ "title": "t", "branch": "main", "changes": [mine, merge] }));
+    let review = world.call(&ben, "review.create", review)?;
+    let diff = world.call(&ana, "review.diff", at(json!({ "number": review["number"] })))?;
+    let shown: Vec<&str> =
+        diff.as_array().into_iter().flatten().filter_map(|file| file["path"].as_str()).collect();
+    assert_eq!(shown, ["b"]);
+    assert_eq!(land(&ben, &[mine, merge])?["status"], "landed");
+    let log = world.call(&ana, "change.log", at(json!({ "revision": "main", "limit": 2 })))?;
+    let more = at(json!({ "revision": "main", "after": log["next"] }));
+    let rest = world.call(&ana, "change.log", more)?;
+    let ids: Vec<&Value> = [&log, &rest]
+        .iter()
+        .flat_map(|page| page["items"].as_array().into_iter().flatten())
+        .map(|entry| &entry["id"])
+        .collect();
+    assert_eq!(ids.len(), 5, "{ids:?}");
+    for id in [base, mine, tip, merge] {
+        assert!(ids.contains(&&json!(id)), "{id} is missing");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_whole_branch_is_merged_into_another_on_the_server() -> TestResult {
+    let (world, ana, ben) = shared()?;
+    let land = |who: &Person, branch: &str, changes: &[ObjectId]| {
+        world.call(who, "change.land", at(json!({ "branch": branch, "changes": changes })))
+    };
+    let base = world.change(&ana, "ana", "app", None, &[("a", Some("0\n"))])?;
+    land(&ana, "main", &[base])?;
+    let one = world.change(&ben, "ana", "app", [base], &[("b", Some("1\n"))])?;
+    let two = world.change(&ben, "ana", "app", [one], &[("b", Some("2\n"))])?;
+    assert_eq!(land(&ben, "side", &[one, two])?["status"], "landed");
+    let tip = world.change(&ana, "ana", "app", [base], &[("a", Some("1\n"))])?;
+    land(&ana, "main", &[tip])?;
+    world.call(&ana, "collaborator.set", at(json!({ "account": "ben" })))?;
+    let merge = at(json!({ "from": "side", "into": "main", "land": true }));
+    let done = world.call(&ana, "change.merge", merge)?;
+    assert_eq!(done["landing"]["status"], "landed", "{done}");
+    let file = world.call(&ana, "file.get", at(json!({ "revision": "main", "path": "b" })))?;
+    assert_eq!(file["text"], "2\n");
+    let blame = world.call(&ana, "file.blame", at(json!({ "revision": "main", "path": "b" })))?;
+    assert_eq!(blame["spans"][0]["origin_changeset"], json!(two));
     Ok(())
 }

@@ -1,4 +1,4 @@
-use crate::objects::is_admitted;
+use crate::objects::require_admitted;
 use crate::operation::{Cx, Page, Run};
 use crate::refs::resolve;
 use crate::{PlatformError, PlatformService, operation};
@@ -311,7 +311,7 @@ operation! {
         follow: bool,
         #[serde(default)]
         #[schemars(description = "Continue from the 'next' of the previous page")]
-        after: Option<ObjectId>,
+        after: Option<String>,
         #[serde(default)]
         limit: Option<u32>,
     }
@@ -324,7 +324,6 @@ impl Run for ShowLog {
         let tip = resolve(cx.tx, &repo_id, &self.revision)?;
         let size = Page::<LogEntry>::size(self.limit);
         let cas = cx.service.cas();
-        let mut start = Some(tip);
         if self.follow && self.after.is_some() {
             return Err(PlatformError::Validation(
                 "'follow' starts at a revision and cannot continue a page; ask again with the \
@@ -332,45 +331,54 @@ impl Run for ShowLog {
                     .to_string(),
             ));
         }
+        let mut places = vec![tip];
         if let Some(after) = &self.after {
-            if !is_admitted(cx.tx, &repo_id, after)? {
-                return Err(PlatformError::NotFound(format!("change {after}")));
+            places = after.split('.').map(str::parse).collect::<Result<_, _>>()?;
+            for place in &places {
+                require_admitted(cx.tx, &repo_id, place)?;
             }
-            start = cas.get_changeset(after)?.parents.first().copied();
         }
         let mut ids = Vec::new();
-        match &self.path {
-            Some(path) => {
+        let mut next: Vec<String> = Vec::new();
+        match (&self.path, places.as_slice()) {
+            (Some(path), [start]) => {
                 cx.permit.check_readable(path)?;
-                if let Some(start) = start {
-                    let permit = cx.permit;
-                    let follow = |source: &RepoPath| self.follow && permit.can_read(source);
-                    ids = cx.service.engine().log_for_path(&start, path, size + 1, &follow)?;
-                }
+                let permit = cx.permit;
+                let follow = |source: &RepoPath| self.follow && permit.can_read(source);
+                ids = cx.service.engine().log_for_path(start, path, size + 1, &follow)?;
+                next.extend(ids.split_off(size.min(ids.len())).iter().map(ObjectId::to_hex));
             }
-            None => {
-                while let Some(id) = start.filter(|_| ids.len() <= size) {
-                    start = cas.get_changeset(&id)?.parents.first().copied();
+            (Some(_), _) => {
+                return Err(PlatformError::Validation(
+                    "'after' is not from a page about this path".to_string(),
+                ));
+            }
+            (None, _) => {
+                let mut walk = cx.service.engine().newest_first(&places)?;
+                while ids.len() < size
+                    && let Some(id) = walk.advance()?
+                {
                     ids.push(id);
                 }
+                next.extend(walk.waiting().map(ObjectId::to_hex));
             }
         }
-        let mut entries = Vec::with_capacity(ids.len());
+        let mut items = Vec::with_capacity(ids.len());
         for id in ids {
             let change = hide_paths(cx.permit, cas.get_changeset(&id)?);
-            entries.push((
-                id.to_hex(),
-                LogEntry {
-                    id,
-                    parents: change.parents.to_vec(),
-                    author: change.author,
-                    message: change.message,
-                    timestamp_ns: change.timestamp_ns,
-                    files: change.mutations.len(),
-                },
-            ));
+            items.push(LogEntry {
+                id,
+                parents: change.parents.to_vec(),
+                author: change.author,
+                message: change.message,
+                timestamp_ns: change.timestamp_ns,
+                files: change.mutations.len(),
+            });
         }
-        Ok(Page::from_keyed(entries, size))
+        Ok(Page {
+            items,
+            next: (!next.is_empty()).then(|| next.join(".")),
+        })
     }
 }
 

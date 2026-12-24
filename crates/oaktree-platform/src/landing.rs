@@ -5,7 +5,7 @@ use crate::directory::grant_on_repo;
 use crate::issues::close_referenced;
 use crate::leases::blocking_lease;
 use crate::merge_queue::left_by_landing;
-use crate::objects::{add_to_pool, admit, is_admitted, vouch};
+use crate::objects::{add_to_pool, admit, is_vouched, vouch};
 use crate::operation::{Cx, Page, Run, emit_event, list_page};
 use crate::pipeline_spec::Trigger;
 use crate::pipelines::{Purpose, Scheduler, Start};
@@ -24,7 +24,7 @@ use oaktree_crypto::{ObjectId};
 use oaktree_derive::TreeStager;
 use oaktree_merge::{
     Attachment, LandCandidate, LandOutcome, LandReceipt, LandRequest, LandedChangeset, MergeError,
-    PathConflict, touched_paths,
+    PathConflict, base_of, touched_paths,
 };
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
@@ -144,10 +144,16 @@ fn as_merge_error(error: PlatformError) -> MergeError {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct Touched {
+    pub paths: BTreeSet<RepoPath>,
+    pub comment_only: BTreeSet<RepoPath>,
+}
+
 pub struct Examined {
     pub permit: Permit<Land, RepoRef>,
     pub repo: Repo,
-    pub comment_only: BTreeSet<RepoPath>,
+    pub touched: Touched,
     pub candidates: Vec<LandCandidate>,
     pub starts_at: Option<ObjectId>,
 }
@@ -266,22 +272,22 @@ impl PlatformService {
             };
             self.check_contents(tx, &permit, &landing.stack)?;
             gate.check_secrets()?;
-            let comment_only = gate.comment_only_paths()?;
-            gate.check_rules(tx, &comment_only)?;
+            let touched = gate.touched()?;
+            gate.check_rules(tx, &touched)?;
             let candidates = gate.verify_authors(tx)?;
-            let base = landing.stack.first().and_then(|first| first.parents.first());
-            let starts_at = match base {
+            let ids: Vec<ObjectId> = landing.stack.iter().map(Changeset::changeset_id).collect();
+            let starts_at = match base_of(self.engine(), &ids)? {
                 Some(base)
-                    if !repo.is_protected(&landing.target_ref) && is_admitted(tx, &repo.id, base)? =>
+                    if !repo.is_protected(&landing.target_ref) && is_vouched(tx, &repo.id, &base)? =>
                 {
-                    Some(*base)
+                    Some(base)
                 }
                 _ => None,
             };
             Ok(Examination::Fine(Box::new(Examined {
                 permit,
                 repo,
-                comment_only,
+                touched,
                 candidates,
                 starts_at,
             })))
@@ -297,7 +303,7 @@ impl PlatformService {
         let Examined {
             permit,
             repo,
-            comment_only,
+            touched,
             candidates,
             starts_at,
         } = match self.examine(caller, landing, now_ns)? {
@@ -314,7 +320,7 @@ impl PlatformService {
             principal: permit.actor().to_string(),
             landed_at_ns: now_ns,
             dry_run: landing.dry_run,
-            attachment: Some(self.landing_attachment(caller, landing, comment_only, now_ns)),
+            attachment: Some(self.landing_attachment(caller, landing, touched, now_ns)),
         };
         let result = self
             .landing()
@@ -365,7 +371,7 @@ impl PlatformService {
         &self,
         caller: &Caller,
         landing: &StackLanding,
-        comment_only: BTreeSet<RepoPath>,
+        touched: Touched,
         now_ns: i64,
     ) -> Attachment {
         let auth = Arc::clone(self.auth());
@@ -389,7 +395,7 @@ impl PlatformService {
                     repo: &repo,
                     now_ns,
                 }
-                .check(tx, &comment_only)?;
+                .check(tx, &touched)?;
                 add_to_pool(tx, &repo.id, landed.objects, now_ns)?;
                 let ids = || landed.stack.iter().flat_map(|c| [c.submitted_id, c.landed_id]);
                 admit(tx, &repo.id, ids())?;
@@ -538,7 +544,7 @@ impl Gate<'_> {
     fn check_rules(
         &self,
         tx: &mut Transaction,
-        comment_only: &BTreeSet<RepoPath>,
+        touched: &Touched,
     ) -> Result<(), PlatformError> {
         Rules {
             permit: self.permit,
@@ -546,12 +552,22 @@ impl Gate<'_> {
             repo: self.repo,
             now_ns: self.now_ns,
         }
-        .check(tx, comment_only)
+        .check(tx, touched)
     }
 
     fn verify_authors(&self, tx: &mut Transaction) -> Result<Vec<LandCandidate>, PlatformError> {
         let mut candidates = Vec::with_capacity(self.landing.stack.len());
         for changeset in &self.landing.stack {
+            let is_acceptable =
+                changeset.signature.is_some() || !self.repo.policy.signed_changes;
+            if is_acceptable && is_vouched(tx, &self.repo.id, &changeset.changeset_id())? {
+                candidates.push(LandCandidate {
+                    changeset: changeset.clone(),
+                    author_public_key: None,
+                    is_vouched: true,
+                });
+                continue;
+            }
             let author_public_key = self.service.auth().verify_authorship(
                 tx,
                 &self.landing.submitted_by,
@@ -562,6 +578,7 @@ impl Gate<'_> {
             candidates.push(LandCandidate {
                 changeset: changeset.clone(),
                 author_public_key,
+                is_vouched: false,
             });
         }
         Ok(candidates)
@@ -605,10 +622,18 @@ impl Gate<'_> {
         Ok(())
     }
 
+    fn touched(&self) -> Result<Touched, PlatformError> {
+        Ok(Touched {
+            paths: touched_paths(self.service.engine(), &self.landing.stack)?,
+            comment_only: self.comment_only_paths()?,
+        })
+    }
+
     fn comment_only_paths(&self) -> Result<BTreeSet<RepoPath>, PlatformError> {
         let rules = &self.repo.policy.path_approvals;
         let mut found = BTreeSet::new();
-        if !rules.iter().any(|rule| rule.skip_comment_only) {
+        let has_merge = self.landing.stack.iter().any(|change| change.parents.len() > 1);
+        if has_merge || !rules.iter().any(|rule| rule.skip_comment_only) {
             return Ok(found);
         }
         let Some(first) = self.landing.stack.first() else {
@@ -647,14 +672,13 @@ impl Rules<'_> {
     fn check(
         &self,
         tx: &mut Transaction,
-        comment_only: &BTreeSet<RepoPath>,
+        touched: &Touched,
     ) -> Result<(), PlatformError> {
-        let touched = touched_paths(&self.landing.stack);
-        self.permit.check_writable(&touched)?;
+        self.permit.check_writable(&touched.paths)?;
         if self.landing.via == Via::Repair {
             return Ok(());
         }
-        self.check_leases(tx, &touched)?;
+        self.check_leases(tx, &touched.paths)?;
         if !self.repo.is_protected(&self.landing.target_ref) {
             return Ok(());
         }
@@ -668,7 +692,7 @@ impl Rules<'_> {
             Some(number) => Some(load_review(tx, &self.repo.id, number)?),
             None => None,
         };
-        self.check_approvals(tx, review.as_ref(), &touched, comment_only)?;
+        self.check_approvals(tx, review.as_ref(), touched)?;
         let head = self
             .landing
             .stack
@@ -729,8 +753,7 @@ impl Rules<'_> {
         &self,
         tx: &mut Transaction,
         review: Option<&Review>,
-        touched: &BTreeSet<RepoPath>,
-        comment_only: &BTreeSet<RepoPath>,
+        touched: &Touched,
     ) -> Result<(), PlatformError> {
         let policy = &self.repo.policy;
         let agents = require_org(tx, &self.repo.org_id)?.agent_policy;
@@ -782,6 +805,7 @@ impl Rules<'_> {
             }));
         }
         let fenced = touched
+            .paths
             .iter()
             .find(|path| policy.fenced_paths.iter().any(|fence| path.matches_prefix(fence)));
         if let Some(path) = fenced
@@ -791,9 +815,9 @@ impl Rules<'_> {
             return Err(blocked(format!("'{path}' is fenced and needs a person's approval")));
         }
         for rule in &policy.path_approvals {
-            let applies = touched.iter().any(|path| {
+            let applies = touched.paths.iter().any(|path| {
                 path.matches_prefix(&rule.path)
-                    && !(rule.skip_comment_only && comment_only.contains(path))
+                    && !(rule.skip_comment_only && touched.comment_only.contains(path))
             });
             if !applies {
                 continue;

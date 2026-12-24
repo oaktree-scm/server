@@ -279,19 +279,16 @@ impl PlatformService {
             text: String::new(),
         };
         let mut listed = 0usize;
-        let mut next = Some(range.change);
-        while let Some(id) = next {
-            if let Some((_, since)) = &range.since
-                && self.engine().is_ancestor(&id, since)?
-            {
-                break;
-            }
+        let mut walk = self.engine().newest_first(&[range.change])?;
+        while let Some(id) = match &range.since {
+            Some((_, since)) => walk.advance_past(since)?,
+            None => walk.advance()?,
+        } {
             if listed >= MOST_CHANGES_LISTED {
                 notes.shortened = true;
                 break;
             }
             let change = self.cas().get_changeset(&id)?;
-            next = change.parents.first().copied();
             let visible = change.mutations.is_empty()
                 || change.mutations.keys().any(|path| {
                     permit.can_read(path)

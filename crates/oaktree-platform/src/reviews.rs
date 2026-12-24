@@ -12,7 +12,7 @@ use oaktree_auth::{AgentPassport, Permissions, Subject};
 use oaktree_core::{Changeset, RepoPath};
 use oaktree_crypto::{HybridSignature, ObjectId};
 use oaktree_derive::TreeStager;
-use oaktree_merge::LandedChangeset;
+use oaktree_merge::{LandedChangeset, base_of, touched_paths};
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -264,8 +264,8 @@ where
     let repo = require_repo(cx.tx, &repo_id)?;
     let stack = cx.service.load_stack(cx.tx, &repo_id, changes)?;
     cx.service.check_contents(cx.tx, cx.permit, &stack)?;
+    cx.permit.check_writable(&touched_paths(cx.service.engine(), &stack)?)?;
     for changeset in &stack {
-        cx.permit.check_writable(changeset.mutations.keys())?;
         cx.service.auth().verify_authorship(
             cx.tx,
             cx.permit.actor(),
@@ -286,10 +286,7 @@ where
     O: crate::operation::Operation<Scope = oaktree_auth::RepoRef>,
 {
     let repo = require_repo(cx.tx, &cx.permit.target().id)?;
-    let base = match review.latest()?.changes.first() {
-        Some(first) => cx.service.cas().get_changeset(first)?.parents.first().copied(),
-        None => None,
-    };
+    let base = base_of(cx.service.engine(), &review.latest()?.changes)?;
     let version = ReviewVersion {
         repo: &repo,
         number: review.number,
@@ -597,12 +594,12 @@ impl Run for DiffReview {
             Some(number) => review.iteration(number)?,
             None => review.latest()?,
         };
-        let (Some(first), Some(head)) = (to.changes.first(), to.changes.last()) else {
+        let Some(head) = to.changes.last() else {
             return Ok(Vec::new());
         };
         let base = match self.from_version {
             Some(number) => review.iteration(number)?.changes.last().copied(),
-            None => cx.service.cas().get_changeset(first)?.parents.first().copied(),
+            None => base_of(cx.service.engine(), &to.changes)?,
         };
         diff_trees(cx.service, cx.permit, base.as_ref(), Some(head), &[])
     }
@@ -670,9 +667,7 @@ fn check_place(
     let stager = TreeStager::new(service.cas());
     let changes = &review.latest()?.changes;
     let mut sides: Vec<ObjectId> = changes.last().copied().into_iter().collect();
-    if let Some(first) = changes.first() {
-        sides.extend(service.engine().position(first)?.parents.first());
-    }
+    sides.extend(base_of(service.engine(), changes)?);
     for side in sides {
         let tree = service.engine().derive_tree_manifest(&side)?;
         let Some(file) = stager.file_at(Some(&tree), path)? else {

@@ -11,7 +11,8 @@ use oaktree_core::{Changeset, FileMode, FileMutation, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::TreeStager;
 use oaktree_merge::{
-    MergeOutcome, PathConflict, RebaseStackOutcome, Signer, ThreeWayMerger, rebase_changeset_stack,
+    MAX_STACK_CHANGESETS, MergeOutcome, PathConflict, RebaseStackOutcome, Signer, ThreeWayMerger,
+    rebase_changeset_stack, touched_paths,
 };
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
@@ -65,6 +66,7 @@ pub enum FileEdit {
 struct NewChange<'a> {
     repo: &'a Repo,
     branch: &'a str,
+    brings: Vec<Changeset>,
     parents: Vec<ObjectId>,
     message: String,
     mutations: BTreeMap<RepoPath, FileMutation>,
@@ -149,7 +151,9 @@ where
     let (author, now_ns) = (cx.actor(), cx.now_ns);
     let changeset =
         cx.service.sign_change(author, new.parents, new.message, new.mutations, now_ns)?;
-    admit_and_land(cx, new.repo, new.branch, vec![changeset], new.land)
+    let mut stack = new.brings;
+    stack.push(changeset);
+    admit_and_land(cx, new.repo, new.branch, stack, new.land)
 }
 
 fn admit_and_land<O>(
@@ -162,9 +166,7 @@ fn admit_and_land<O>(
 where
     O: Operation<Scope = RepoRef>,
 {
-    for changeset in &stack {
-        cx.permit.check_writable(changeset.mutations.keys())?;
-    }
+    cx.permit.check_writable(&touched_paths(cx.service.engine(), &stack)?)?;
     let changes: Vec<ObjectId> = stack.iter().map(Changeset::changeset_id).collect();
     if cx.dry_run {
         return Ok(EditReport::Created {
@@ -354,6 +356,7 @@ impl Run for CommitFiles {
         let new = NewChange {
             repo: &repo,
             branch: &base.branch,
+            brings: Vec::new(),
             parents: parent.into_iter().collect(),
             message: self.message.clone(),
             mutations,
@@ -431,6 +434,7 @@ impl Run for RevertChange {
         let new = NewChange {
             repo: &repo,
             branch: &base.branch,
+            brings: Vec::new(),
             parents: vec![tip],
             message: self
                 .message
@@ -475,6 +479,7 @@ impl Run for PickChange {
         let new = NewChange {
             repo: &repo,
             branch: &base.branch,
+            brings: Vec::new(),
             parents: vec![tip],
             message: format!("{}\n\nPicked from {picked}.", changeset.message.trim_end()),
             mutations: BTreeMap::new(),
@@ -506,10 +511,26 @@ impl Run for MergeChange {
         if cx.service.engine().is_ancestor(&from, &tip)? {
             return Ok(EditReport::NothingToDo);
         }
+        let ahead = cx.service.engine().ahead_of(&from, &[tip])?;
+        if ahead.len() >= MAX_STACK_CHANGESETS {
+            return Err(PlatformError::Validation(format!(
+                "'{}' is {} changes ahead of '{}', and at most {} can be merged at once; merge \
+                 an older change of it first",
+                self.from,
+                ahead.len(),
+                self.into,
+                MAX_STACK_CHANGESETS - 1
+            )));
+        }
+        let brings = ahead
+            .iter()
+            .map(|id| cx.service.cas().get_changeset(id))
+            .collect::<Result<Vec<_>, _>>()?;
         let outcome = ThreeWayMerger::merge_changesets(cx.service.engine(), &tip, &from)?;
         let new = NewChange {
             repo: &repo,
             branch: &base.branch,
+            brings,
             parents: vec![tip, from],
             message: self
                 .message

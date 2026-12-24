@@ -5,6 +5,7 @@ use oaktree_auth::{Action, AuthError, Permissions, Permit, ReadRepo, RepoRef};
 use oaktree_core::{BlobDescriptor, Changeset, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{DirEntry, TreeStager};
+use oaktree_merge::StackShape;
 use oaktree_storage::{DerivedSlot, ObjectKind, RawCasWireFrame, Transaction};
 use std::collections::{BTreeMap, HashSet};
 
@@ -258,7 +259,8 @@ impl PlatformService {
             return Err(PlatformError::Validation("no changes were given".to_string()));
         }
         let mut stack: Vec<Changeset> = Vec::with_capacity(ids.len());
-        for (index, id) in ids.iter().enumerate() {
+        let mut before = HashSet::with_capacity(ids.len());
+        for id in ids {
             if !in_pool(tx, repo_id, id)? {
                 return Err(PlatformError::Validation(format!(
                     "change {id} has not been uploaded to this repository"
@@ -266,16 +268,11 @@ impl PlatformService {
             }
             let changeset = self.cas().get_changeset(id)?;
             for parent in &changeset.parents {
-                let below = index > 0 && *parent == ids[index - 1];
-                if !below {
+                if !before.contains(parent) {
                     require_admitted(tx, repo_id, parent)?;
                 }
             }
-            if index > 0 && changeset.parents.first() != Some(&ids[index - 1]) {
-                return Err(PlatformError::Validation(format!(
-                    "change {id} does not build on the one before it"
-                )));
-            }
+            before.insert(*id);
             let depth = self.engine().depth_above(&changeset.parents)?;
             if changeset.depth != depth {
                 return Err(PlatformError::Validation(format!(
@@ -285,6 +282,8 @@ impl PlatformService {
             }
             stack.push(changeset);
         }
+        StackShape::of(stack.iter())
+            .map_err(|error| PlatformError::Validation(error.to_string()))?;
         Ok(stack)
     }
 
@@ -327,15 +326,17 @@ impl PlatformService {
         blob_id: &ObjectId,
         permit: &Permit<A, RepoRef>,
     ) -> Result<bool, PlatformError> {
-        let Some(parent) = changeset.parents.first() else {
-            return Ok(false);
-        };
         if !permit.can_read(path) {
             return Ok(false);
         }
-        let tree = self.engine().derive_tree_manifest(parent)?;
-        let held = TreeStager::new(self.cas()).file_at(Some(&tree), path)?;
-        Ok(held.is_some_and(|file| file.blob_id == *blob_id))
+        let stager = TreeStager::new(self.cas());
+        for parent in &changeset.parents {
+            let tree = self.engine().derive_tree_manifest(parent)?;
+            if stager.file_at(Some(&tree), path)?.is_some_and(|file| file.blob_id == *blob_id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn admit_stack(

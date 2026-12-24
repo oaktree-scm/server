@@ -230,11 +230,11 @@ impl World {
         who: &Person,
         org: &str,
         repo: &str,
-        parent: Option<ObjectId>,
+        parents: impl IntoIterator<Item = ObjectId>,
         files: &[(&str, Option<&str>)],
     ) -> Result<ObjectId, PlatformError> {
         let message = format!("change by {}", who.name);
-        self.change_saying(who, org, repo, parent, files, &message)
+        self.change_saying(who, org, repo, parents, files, &message)
     }
 
     pub fn upload_blob(
@@ -254,10 +254,11 @@ impl World {
         who: &Person,
         org: &str,
         repo: &str,
-        parent: Option<ObjectId>,
+        parents: impl IntoIterator<Item = ObjectId>,
         files: &[(&str, Option<&str>)],
         message: &str,
     ) -> Result<ObjectId, PlatformError> {
+        let parents: SmallVec<_> = parents.into_iter().collect();
         let mut objects = Vec::new();
         let mut mutations = BTreeMap::new();
         for (path, content) in files {
@@ -276,8 +277,8 @@ impl World {
             mutations.insert(RepoPath::new(path)?, mutation);
         }
         let mut change = Changeset {
-            depth: self.service.engine().depth_above(parent.as_slice())?,
-            parents: parent.into_iter().collect::<SmallVec<_>>(),
+            depth: self.service.engine().depth_above(&parents)?,
+            parents,
             author: who.name.clone(),
             author_key_id: who.key.public_key().key_id,
             timestamp_ns: self.now(),

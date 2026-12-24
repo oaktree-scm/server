@@ -560,9 +560,8 @@ impl PlatformService {
             match self.examine_queued(repo, member.review, via, now_ns) {
                 Ok((landing, order, Examination::Fine(examined))) => {
                     let caller = order.caller();
-                    let comment_only = examined.comment_only;
-                    let attachment =
-                        self.landing_attachment(&caller, &landing, comment_only, now_ns);
+                    let touched = examined.touched;
+                    let attachment = self.landing_attachment(&caller, &landing, touched, now_ns);
                     ready.push((member, order.actor().to_string(), attachment));
                 }
                 Ok((_, _, Examination::AlreadyLanded(_))) => {
