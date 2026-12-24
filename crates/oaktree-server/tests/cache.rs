@@ -10,7 +10,18 @@ use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct Started(Child);
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        drop(self.0.kill());
+        drop(self.0.wait());
+    }
+}
 
 struct Near {
     node: CacheNode,
@@ -212,6 +223,31 @@ async fn a_new_cache_starts_with_what_another_holds() -> Any<()> {
     assert_eq!(held_on_disk(second.path())?, held);
     warm.node.stop().await;
     near.node.stop().await;
+    let by_command = tempfile::tempdir()?;
+    let metrics = free_address()?;
+    let _started = Started(
+        Command::new(env!("CARGO_BIN_EXE_oak-server"))
+            .args(["cache", "--upstream", &server.url, "--metrics-listen", &metrics.to_string()])
+            .arg("--trust")
+            .arg(server.data_dir().join("development-tls/certificate.pem"))
+            .arg("--data-dir")
+            .arg(by_command.path().join("cache"))
+            .arg("--socket")
+            .arg(by_command.path().join("oak.sock"))
+            .arg("--start-from")
+            .arg(first.path().join("cache"))
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let seen = loop {
+        match measures(metrics).await {
+            Ok(seen) => break seen,
+            Err(error) if Instant::now() > deadline => return Err(error),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    assert!(seen["oak_cache_bytes"] > f64::from(PIECE) * 20.0, "{seen:?}");
 
     let shelf = first.path().join("cache/objects/shelf-00000000");
     for part in fs::read_dir(&shelf)? {

@@ -1,13 +1,14 @@
 use crate::bucket::Bucket;
 use crate::config::{Clustered, Config};
 use crate::egress::Outside;
-use crate::tls::write_private;
 use crate::{ServerError, now_ns};
 use oaktree_cluster::{Cluster, ClusterConfig, ClusterStore, Operator, PeerBlobs};
 use oaktree_crypto::{LinkKey, RootKey, TrustedRoots};
 use oaktree_derive::DerivationEngine;
 use oaktree_platform::PlatformService;
-use oaktree_storage::{Copies, MvccCatalog, RedbStore, SegmentCas, SegmentCasConfig, sync_dir};
+use oaktree_storage::{
+    Copies, MvccCatalog, RedbStore, SegmentCas, SegmentCasConfig, sync_dir, write_private_file,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,7 +68,7 @@ pub fn root_key(config: &Config, is_new: bool) -> Result<RootKey, ServerError> {
             if let Some(dir) = path.parent() {
                 file(dir, fs::create_dir_all(dir))?;
             }
-            write_private(&path, key.to_hex().as_bytes())?;
+            write_private_file(&path, key.to_hex().as_bytes())?;
             Ok(key)
         }
         None => Err(told(format!(

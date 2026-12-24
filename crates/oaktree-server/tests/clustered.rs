@@ -1,17 +1,16 @@
 use oaktree_client::Transport;
 use oaktree_server::backing::{cluster_operator, found_cluster, move_to_bucket};
-use oaktree_server::config::{Bucketed, Clustered, Config};
+use oaktree_server::config::{Clustered, Config};
 use oaktree_platform::PlatformError;
 use oaktree_server::bucket::Tidied;
 use oaktree_server::now_ns;
 use oaktree_storage::placement::SHARED;
 use oaktree_storage::{Copies, ObjectKind, RawCasWireFrame, StorageError};
-use oaktree_testing::bucket::{FakeBucket, KEY_ID, NAME};
+use oaktree_testing::bucket::{FakeBucket, bucketed, real_bucket};
 use oaktree_testing::{Any, Bench, Person, Server, free_address};
 use serde_json::{Value, json};
 use oaktree_crypto::ObjectId;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -179,22 +178,7 @@ async fn no_machine_holds_a_full_copy() -> Any<()> {
     Ok(())
 }
 
-fn bucketed(fake: &FakeBucket, dir: &Path) -> Any<Bucketed> {
-    let secret = dir.join("bucket.secret");
-    std::fs::write(&secret, "not a real secret\n")?;
-    Ok(Bucketed {
-        bucket: NAME.to_string(),
-        prefix: "oak".to_string(),
-        region: "test-1".to_string(),
-        endpoint: Some(fake.url.clone()),
-        access_key_id: Some(KEY_ID.to_string()),
-        secret_access_key_file: Some(secret),
-        trust: None,
-        allow_http: true,
-    })
-}
-
-async fn tidy(server: &Server, all_unused: bool) -> Any<Tidied> {
+async fn tidy(server: &Server, all_unused: bool, at_ns: i64) -> Any<Tidied> {
     let bucket = server.node.bucket.as_ref().ok_or("no bucket")?;
     let unreferenced = |among: HashSet<_>| {
         let service = server.node.app.service.clone();
@@ -207,7 +191,7 @@ async fn tidy(server: &Server, all_unused: bool) -> Any<Tidied> {
                 .map_err(|e| StorageError::StoreUnavailable(e.to_string()))?
         }
     };
-    Ok(bucket.tidy::<PlatformError, _>(now_ns(), unreferenced).await?)
+    Ok(bucket.tidy::<PlatformError, _>(at_ns, unreferenced).await?)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -223,7 +207,7 @@ async fn contents_live_in_a_bucket_and_unused_ones_are_removed_carefully() -> An
     let one = ana.land("ana", "app", bench.change("ana", &ana.key, None, &files, "One")?).await?;
 
     let (dir, mut config) = server.stop().await;
-    config.objects = Some(bucketed(&fake, keys.path())?);
+    config.objects = Some(bucketed(&fake.url, keys.path(), "oak")?);
     assert!(Server::open_in(tempfile::tempdir()?, config.clone()).await.is_err());
     let moved = move_to_bucket(&config).await?;
     assert_eq!(fake.keys("oak/objects/").len(), moved);
@@ -244,21 +228,21 @@ async fn contents_live_in_a_bucket_and_unused_ones_are_removed_carefully() -> An
     let frames = vec![stray.clone()];
     tokio::task::spawn_blocking(move || bucket.keep(&frames)).await??;
     let before = fake.keys("oak/objects/").len();
-    assert_eq!(tidy(&server, false).await?.trashed, 0, "new objects are left alone");
+    assert_eq!(tidy(&server, false, now_ns()).await?.trashed, 0, "new objects are left alone");
     fake.age(DAY * 2);
-    assert_eq!(tidy(&server, false).await?.trashed, 1);
+    assert_eq!(tidy(&server, false, now_ns()).await?.trashed, 1);
     assert_eq!(fake.keys("oak/trash/").len(), 1);
 
-    assert_eq!(tidy(&server, true).await?.trashed, before - 1);
+    assert_eq!(tidy(&server, true, now_ns()).await?.trashed, before - 1);
     let (dir, config) = server.stop().await;
     std::fs::remove_dir_all(config.data_dir.join("objects"))?;
     let server = Server::open_in(dir, config).await?;
     let ana = at(&server, &ana)?;
     assert_eq!(read(&ana, "a.txt").await?, "one\n", "a wrongly removed object is still found");
-    let restored = tidy(&server, false).await?;
+    let restored = tidy(&server, false, now_ns()).await?;
     assert_eq!((restored.restored, restored.purged), (before - 1, 0));
     fake.age(DAY * 8);
-    assert_eq!(tidy(&server, false).await?.purged, 1);
+    assert_eq!(tidy(&server, false, now_ns()).await?.purged, 1);
     assert_eq!((fake.keys("oak/trash/").len(), fake.keys("oak/objects/").len()), (0, before - 1));
     server.stop().await;
     Ok(())
@@ -300,5 +284,59 @@ async fn what_one_server_accepted_every_server_knows_at_once() -> Any<()> {
             assert!(read(person, "a.txt").await.is_err(), "round {round}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an S3 server"]
+async fn a_real_bucket_holds_contents_and_gives_them_back() -> Any<()> {
+    let keys = tempfile::tempdir()?;
+    let prefix = format!("contents-{}", std::process::id());
+    let bucket = bucketed(&real_bucket()?, keys.path(), &prefix)?;
+    let server = Server::start_with(|config| config.objects = Some(bucket)).await?;
+    let ana = server.person("ana").await?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
+    let bench = Bench::default();
+    let long = "a long line of text\n".repeat(1_000_000);
+    let many: Vec<(String, String)> =
+        (0..1500).map(|n| (format!("many/{n}.txt"), format!("file {n}\n"))).collect();
+    let mut files: Vec<(&str, Option<&[u8]>)> =
+        many.iter().map(|(path, text)| (path.as_str(), Some(text.as_bytes()))).collect();
+    files.push(("long.txt", Some(long.as_bytes())));
+    let first = ana.land("ana", "app", bench.change("ana", &ana.key, None, &files, "Many")?).await?;
+
+    let (dir, config) = server.stop().await;
+    std::fs::remove_dir_all(config.data_dir.join("objects"))?;
+    let server = Server::open_in(dir, config).await?;
+    let ana = at(&server, &ana)?;
+    for (path, text) in many.iter().step_by(100) {
+        assert_eq!(read(&ana, path).await?, *text);
+    }
+    let held = ana.ask("tree.list", json!({ "org": "ana", "repo": "app", "revision": "main" })).await?;
+    assert!(held.to_string().contains("long.txt"), "{held}");
+
+    let bucket = server.node.bucket.clone().ok_or("no bucket")?;
+    let stray = vec![RawCasWireFrame::plain(ObjectKind::Chunk, b"stray".to_vec())];
+    let own = bucket.clone();
+    tokio::task::spawn_blocking(move || own.keep(&stray)).await??;
+    let kept = tidy(&server, false, now_ns()).await?;
+    assert_eq!((kept.trashed, kept.purged), (0, 0), "new objects are left alone");
+    let day = i64::try_from(DAY.as_nanos())?;
+    assert_eq!(tidy(&server, false, now_ns() + 2 * day).await?.trashed, 1);
+    let wrongly = tidy(&server, true, now_ns() + 2 * day).await?.trashed;
+    assert!(wrongly > 1500, "{wrongly}");
+    let back = tidy(&server, false, now_ns() + 2 * day).await?;
+    assert_eq!((back.restored, back.purged), (wrongly, 0));
+    assert_eq!(tidy(&server, false, now_ns() + 10 * day).await?.purged, 1);
+
+    let files: [(&str, Option<&[u8]>); 1] = [("after.txt", Some(b"after\n"))];
+    ana.land("ana", "app", bench.change("ana", &ana.key, Some(first), &files, "After")?).await?;
+    let (dir, config) = server.stop().await;
+    std::fs::remove_dir_all(config.data_dir.join("objects"))?;
+    let server = Server::open_in(dir, config).await?;
+    let ana = at(&server, &ana)?;
+    assert_eq!(read(&ana, "after.txt").await?, "after\n");
+    assert_eq!(read(&ana, "many/7.txt").await?, "file 7\n");
+    server.stop().await;
     Ok(())
 }

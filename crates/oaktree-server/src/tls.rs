@@ -1,11 +1,10 @@
 use crate::ServerError;
 use crate::config::Tls;
 use oaktree_crypto::{certified_key, lifetime_of, self_signed};
+use oaktree_storage::{write_file_atomic, write_private_file};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -44,17 +43,6 @@ fn read(path: &Path) -> Result<Vec<u8>, ServerError> {
     fs::read(path).map_err(|e| ServerError::File(path.to_path_buf(), e))
 }
 
-pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), ServerError> {
-    let failed = |e| ServerError::File(path.to_path_buf(), e);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(failed)?;
-    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(failed)
-}
-
 fn development_files(data_dir: &Path, name: &str) -> Result<(PathBuf, PathBuf), ServerError> {
     let dir = data_dir.join("development-tls");
     let (certificate, key) = (dir.join("certificate.pem"), dir.join("key.pem"));
@@ -65,9 +53,8 @@ fn development_files(data_dir: &Path, name: &str) -> Result<(PathBuf, PathBuf), 
             names.push(name.to_string());
         }
         let made = self_signed(names)?;
-        fs::write(&certificate, made.certificate_pem)
-            .map_err(|e| ServerError::File(certificate.clone(), e))?;
-        write_private(&key, made.key_pem.as_bytes())?;
+        write_file_atomic(&certificate, made.certificate_pem.as_bytes())?;
+        write_private_file(&key, made.key_pem.as_bytes())?;
     }
     Ok((certificate, key))
 }

@@ -1,20 +1,24 @@
 use crate::{Any, Person, free_address};
 use oaktree_client::{Client, Identity, Transport};
 use oaktree_crypto::{HybridKeypair, TrustedRoots};
+pub use rustix::process::Signal;
+use rustix::process::{Pid, kill_process};
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TIME_TO_START: Duration = Duration::from_secs(30);
+const TIME_TO_SETTLE: Duration = Duration::from_secs(180);
+const QUIET_LOOKS: usize = 5;
 
 pub struct Process {
     pub dir: PathBuf,
     pub listen: SocketAddr,
     pub metrics: SocketAddr,
-    binary: PathBuf,
+    start_with: Vec<String>,
     running: Mutex<Option<Child>>,
 }
 
@@ -23,17 +27,50 @@ pub struct Processes {
     dir: tempfile::TempDir,
 }
 
+#[derive(Default)]
 pub struct Shape<'a> {
     pub nodes: usize,
     pub shards: usize,
     pub settings: &'a str,
+    pub percent_of_a_core: Option<u32>,
+    pub own_addresses: bool,
+}
+
+fn settings_for(dir: &Path, listen: SocketAddr, metrics: SocketAddr, public_port: u16, more: &str) -> String {
+    format!(
+        "data_dir = \"{}\"\nlisten = [\"{listen}\"]\nmetrics_listen = \"{metrics}\"\n\
+         public_url = \"https://localhost:{public_port}\"\nopen_sign_up = true\nhttp3 = false\n\
+         {more}\n[tls]\nfrom = \"development\"\n",
+        dir.display(),
+    )
+}
+
+pub fn inside_address(number: usize) -> Any<Ipv4Addr> {
+    Ok(Ipv4Addr::new(127, 0, 1, u8::try_from(number + 1)?))
 }
 
 impl Process {
     pub fn command(&self, words: &[&str]) -> Command {
-        let mut command = Command::new(&self.binary);
-        command.args(words).arg("--config").arg(self.dir.join("oak.toml"));
+        let mut command = Command::new(&self.start_with[0]);
+        command.args(&self.start_with[1..]).args(words).arg("--config").arg(self.dir.join("oak.toml"));
         command
+    }
+
+    pub fn alone(binary: &Path, dir: &Path) -> Any<Self> {
+        let at = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let (listen, metrics) = (at(8443), at(9100));
+        let settings = dir.join("oak.toml");
+        if !settings.exists() {
+            let text = settings_for(dir, listen, metrics, listen.port(), "");
+            oaktree_storage::write_file_atomic(&settings, text.as_bytes())?;
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            listen,
+            metrics,
+            start_with: vec![binary.display().to_string()],
+            running: Mutex::new(None),
+        })
     }
 
     pub fn output(&self, words: &[&str]) -> Any<Output> {
@@ -72,7 +109,7 @@ impl Process {
     }
 
     pub fn finish(&self, patience: Duration) -> Any<()> {
-        self.signal("-TERM")?;
+        self.signal(Signal::TERM)?;
         let Some(mut process) = self.running.lock().map_err(|_| "poisoned")?.take() else {
             return Err("it is not running".into());
         };
@@ -95,9 +132,9 @@ impl Process {
         self.running.lock().ok()?.as_ref().map(Child::id)
     }
 
-    pub fn signal(&self, signal: &str) -> Any<()> {
-        if let Some(id) = self.id() {
-            Command::new("kill").args([signal, &id.to_string()]).status()?;
+    pub fn signal(&self, signal: Signal) -> Any<()> {
+        if let Some(id) = self.running.lock().map_err(|_| "poisoned")?.as_ref().map(Pid::from_child) {
+            kill_process(id, signal)?;
         }
         Ok(())
     }
@@ -144,24 +181,29 @@ impl Drop for Process {
 impl Processes {
     pub async fn start(binary: &Path, shape: &Shape<'_>) -> Any<Self> {
         let dir = tempfile::tempdir()?;
-        let (public, meeting) = (free_address()?, free_address()?);
+        let (public, mut meeting) = (free_address()?, free_address()?);
+        if shape.own_addresses {
+            meeting.set_ip(inside_address(0)?.into());
+        }
+        let mut start_with = Vec::new();
+        if let Some(percent) = shape.percent_of_a_core {
+            let quota = format!("CPUQuota={percent}%");
+            start_with.extend(["systemd-run", "--user", "--scope", "-q", "-p", "CPUQuotaPeriodSec=20ms", "-p", &quota].map(str::to_string));
+        }
+        start_with.push(binary.display().to_string());
         let mut nodes: Vec<Process> = Vec::new();
         for number in 0..shape.nodes {
             let own = dir.path().join(number.to_string());
             std::fs::create_dir_all(&own)?;
-            let (listen, inside, join) = match number {
+            let (listen, mut inside, join) = match number {
                 0 => (public, meeting, String::new()),
                 _ => (free_address()?, free_address()?, format!("\"{meeting}\"")),
             };
+            if shape.own_addresses {
+                inside.set_ip(inside_address(number)?.into());
+            }
             let metrics = free_address()?;
-            let mut settings = format!(
-                "data_dir = \"{}\"\nlisten = [\"{listen}\"]\nmetrics_listen = \"{metrics}\"\n\
-                 public_url = \"https://localhost:{}\"\nopen_sign_up = true\nhttp3 = false\n\
-                 {}\n[tls]\nfrom = \"development\"\n",
-                own.display(),
-                public.port(),
-                shape.settings,
-            );
+            let mut settings = settings_for(&own, listen, metrics, public.port(), shape.settings);
             if shape.nodes > 1 {
                 settings.push_str(&format!(
                     "[cluster]\nlisten = \"{inside}\"\njoin = [{join}]\nshards = {}\n",
@@ -176,7 +218,7 @@ impl Processes {
                 dir: own,
                 listen,
                 metrics,
-                binary: binary.to_path_buf(),
+                start_with: start_with.clone(),
                 running: Mutex::new(None),
             };
             if number == 0 && shape.nodes > 1 {
@@ -189,6 +231,24 @@ impl Processes {
             node.is_ready().await?;
         }
         Ok(Self { nodes, dir })
+    }
+
+    pub async fn settle(&self) -> Any<String> {
+        let started = Instant::now();
+        let (mut last, mut same) = (String::new(), 0);
+        while started.elapsed() < TIME_TO_SETTLE {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let output = self.nodes[0].command(&["cluster", "status"]).output()?;
+            let text = String::from_utf8(output.stdout)?;
+            let ready = text.matches("  ready, ").count();
+            let is_same = ready == self.nodes.len() && text == last;
+            same = if is_same { same + 1 } else { 0 };
+            if same >= QUIET_LOOKS {
+                return Ok(text);
+            }
+            last = text;
+        }
+        Err(format!("the shards did not come to rest:\n{last}").into())
     }
 
     pub fn path(&self) -> &Path {

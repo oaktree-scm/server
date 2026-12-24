@@ -15,6 +15,7 @@ async fn alone(settings: &str) -> Any<Processes> {
         nodes: 1,
         shards: 1,
         settings,
+        ..Shape::default()
     };
     Processes::start(Path::new(env!("CARGO_BIN_EXE_oak-server")), &shape).await
 }
@@ -139,6 +140,7 @@ async fn a_cluster_backs_up_soon_after_it_starts() -> Any<()> {
         nodes: 3,
         shards: 2,
         settings: &backups,
+        ..Shape::default()
     };
     let servers = Processes::start(Path::new(env!("CARGO_BIN_EXE_oak-server")), &shape).await?;
     let points = || std::fs::read_dir(outside.path().join("points")).map_or(0, Iterator::count);

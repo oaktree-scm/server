@@ -7,12 +7,15 @@ use oaktree_storage::{ObjectKind, RawCasWireFrame, encode_blob};
 use serde_json::{Value, json};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr as UnixAddress, UnixListener};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod bucket;
 pub mod processes;
+pub mod provider;
 pub mod scrape;
 pub mod workload;
 
@@ -38,13 +41,25 @@ pub struct Made {
 
 const PORTS: std::ops::Range<u16> = 12_000..32_000;
 
+static RESERVED: Mutex<Vec<UnixListener>> = Mutex::new(Vec::new());
+
+fn reserve(port: u16) -> bool {
+    let name = UnixAddress::from_abstract_name(format!("oak-test-port-{port}"));
+    let Ok(held) = name.and_then(|name| UnixListener::bind_addr(&name)) else {
+        return false;
+    };
+    RESERVED.lock().unwrap_or_else(|e| e.into_inner()).push(held);
+    true
+}
+
 pub fn free_address() -> Any<SocketAddr> {
     for _ in 0..1000 {
         let mut raw = [0; 2];
         oaktree_crypto::fill_random(&mut raw)?;
         let port = PORTS.start + u16::from_le_bytes(raw) % (PORTS.end - PORTS.start);
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        if TcpListener::bind(address).is_ok() && UdpSocket::bind(address).is_ok() {
+        let is_free = TcpListener::bind(address).is_ok() && UdpSocket::bind(address).is_ok();
+        if is_free && reserve(port) {
             return Ok(address);
         }
     }

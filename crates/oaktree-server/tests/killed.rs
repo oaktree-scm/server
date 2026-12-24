@@ -1,5 +1,5 @@
 use oaktree_testing::Any;
-use oaktree_testing::processes::{Processes, Shape};
+use oaktree_testing::processes::{Processes, Shape, Signal};
 use oaktree_testing::workload::{Gaps, Writer};
 use serde_json::json;
 use std::path::Path;
@@ -16,6 +16,7 @@ async fn killing_and_freezing_nodes_loses_nothing_that_was_accepted() -> Any<()>
         nodes: 3,
         shards: 4,
         settings: "",
+        ..Shape::default()
     };
     let servers = Processes::start(Path::new(env!("CARGO_BIN_EXE_oak-server")), &shape).await?;
     let ana = servers.nodes[0].register("ana").await?;
@@ -44,9 +45,9 @@ async fn killing_and_freezing_nodes_loses_nothing_that_was_accepted() -> Any<()>
         tokio::time::sleep(Duration::from_secs(3)).await;
         let node = &servers.nodes[round % shape.nodes];
         if round % 4 == 3 {
-            node.signal("-STOP")?;
+            node.signal(Signal::STOP)?;
             tokio::time::sleep(Duration::from_secs(4)).await;
-            node.signal("-CONT")?;
+            node.signal(Signal::CONT)?;
         } else {
             node.kill()?;
             tokio::time::sleep(Duration::from_secs(1)).await;

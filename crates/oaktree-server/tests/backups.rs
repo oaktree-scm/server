@@ -4,7 +4,7 @@ use oaktree_server::backing::{found_cluster, root_key};
 use oaktree_server::backup::{open_vault, over, read_point, restore_backup};
 use oaktree_server::config::{Backups, Bucketed, Clustered, Config};
 use oaktree_server::node::back_up_once;
-use oaktree_testing::bucket::{FakeBucket, KEY_ID, NAME};
+use oaktree_testing::bucket::{FakeBucket, bucketed, real_bucket};
 use oaktree_testing::{Any, Bench, Person, Server, free_address};
 use oaktree_storage::{ObjectKind, RawCasWireFrame};
 use serde_json::json;
@@ -137,18 +137,15 @@ async fn a_server_is_restored_as_it_was_at_either_backup() -> Any<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cluster_is_restored_from_a_bucket() -> Any<()> {
     let (fake, dir) = (FakeBucket::start().await?, tempfile::tempdir()?);
-    let secret = dir.path().join("secret");
-    std::fs::write(&secret, "not a real secret")?;
-    let bucket = Bucketed {
-        bucket: NAME.to_string(),
-        prefix: "backups".to_string(),
-        region: "test-1".to_string(),
-        endpoint: Some(fake.url.clone()),
-        access_key_id: Some(KEY_ID.to_string()),
-        secret_access_key_file: Some(secret),
-        trust: None,
-        allow_http: true,
-    };
+    there_and_back(settings(None, Some(bucketed(&fake.url, dir.path(), "backups")?)), true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an S3 server"]
+async fn a_cluster_is_restored_from_a_real_bucket() -> Any<()> {
+    let dir = tempfile::tempdir()?;
+    let prefix = format!("backups-{}", std::process::id());
+    let bucket = bucketed(&real_bucket()?, dir.path(), &prefix)?;
     there_and_back(settings(None, Some(bucket)), true).await
 }
 

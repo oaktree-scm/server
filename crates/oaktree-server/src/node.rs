@@ -8,13 +8,13 @@ use crate::listen::{self, Doors, Greeting};
 use crate::routes::{private_router, router};
 use crate::seats::Seats;
 use crate::traces::Traces;
-use crate::tls::{CertificateFiles, Certificates, write_private};
+use crate::tls::{CertificateFiles, Certificates};
 use crate::{ServerError, http3, now_ns};
 use axum::Router;
 use http::HeaderValue;
 use oaktree_crypto::{RootKey, quic_server_config, server_config};
 use oaktree_platform::PlatformService;
-use oaktree_storage::StorageError;
+use oaktree_storage::{StorageError, write_private_file};
 use oaktree_platform::maintenance::{CHORES, Pace, Who};
 use std::fs;
 use std::net::SocketAddr;
@@ -59,7 +59,7 @@ fn leave_operator_code(
     let Some(issued) = issued else {
         return Ok(None);
     };
-    write_private(&path, format!("{}\n", issued.code).as_bytes())?;
+    write_private_file(&path, format!("{}\n", issued.code).as_bytes())?;
     Ok(Some(path))
 }
 

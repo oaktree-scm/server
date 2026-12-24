@@ -9,7 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
-axum = { workspace = true }
+axum = { workspace = true, features = ["form"] }
 chrono = { workspace = true }
 http = { workspace = true }
 tokio = { workspace = true }
@@ -22,4 +22,5 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 smallvec = { workspace = true }
 futures-util = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }

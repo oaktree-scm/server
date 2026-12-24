@@ -1,15 +1,18 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use http::Method;
-use oaktree_client::{Call, Client, ClientError, Reply, Transport};
-use oaktree_crypto::{TrustedRoots, outside_client_config, sha256_hex};
+use oaktree_client::{Call, Client, ClientError, Identity, Reply, Transport};
+use oaktree_crypto::{HybridKeypair, TrustedRoots, outside_client_config, self_signed, sha256_hex};
 use oaktree_platform::egress::{Egress, EgressRules, Outbound};
 use oaktree_server::egress::Outside;
-use oaktree_testing::{Any, Server};
+use oaktree_server::Node;
+use oaktree_server::config::{Acme, Config, Tls};
+use oaktree_testing::{Any, Server, free_address};
 use rustls_pki_types::ServerName;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
@@ -255,5 +258,171 @@ async fn outgoing_calls_stay_off_private_networks() -> Any<()> {
     assert_eq!(call(true, &url).await?, Ok(302));
     let request = answered.await??;
     assert!(request.starts_with("POST /hook?x=1 HTTP/1.1") && !request.contains("evil"));
+    Ok(())
+}
+
+async fn sign_up(server: &Server, name: &str, from: Option<&str>) -> Any<Option<u16>> {
+    let key = HybridKeypair::generate()?;
+    let input = json!({ "account": name, "public_key": key.public_key(), "code": null });
+    let mut call = Call::post("/v1/register", "application/json", input.to_string());
+    call.signed_in = false;
+    call.headers.extend(from.map(|from| ("x-forwarded-for", from.to_string())));
+    Ok(status(server.visitor(Transport::Http2)?.send_as_is(&call).await))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_trusted_proxy_says_who_is_asking() -> Any<()> {
+    let near = "127.0.0.1".parse()?;
+    let behind = Server::start_with(|config| {
+        config.trusted_proxies = vec![near];
+        config.limits.sign_ups_per_address_per_day = 1;
+    })
+    .await?;
+    assert_eq!(sign_up(&behind, "ana", Some("203.0.113.7")).await?, None);
+    assert_eq!(sign_up(&behind, "ben", Some("203.0.113.7")).await?, Some(429));
+    assert_eq!(sign_up(&behind, "ben", Some("198.51.100.1, 203.0.113.7")).await?, Some(429));
+    assert_eq!(sign_up(&behind, "ben", Some("203.0.113.8")).await?, None);
+    behind.stop().await;
+
+    let direct = Server::start_with(|config| config.limits.sign_ups_per_address_per_day = 1).await?;
+    assert_eq!(sign_up(&direct, "ana", Some("203.0.113.7")).await?, None);
+    assert_eq!(sign_up(&direct, "ben", Some("203.0.113.8")).await?, Some(429));
+    direct.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_server_takes_up_a_new_certificate() -> Any<()> {
+    let dir = tempfile::tempdir()?;
+    let (certificate, key) = (dir.path().join("certificate.pem"), dir.path().join("key.pem"));
+    let renew = || -> Any<TrustedRoots> {
+        let made = self_signed(vec!["localhost".to_string()])?;
+        std::fs::write(&certificate, &made.certificate_pem)?;
+        std::fs::write(&key, &made.key_pem)?;
+        Ok(TrustedRoots::from_pem(made.certificate_pem.as_bytes())?)
+    };
+    let first = renew()?;
+    let address = free_address()?;
+    let url = format!("https://localhost:{}", address.port());
+    let node = Node::start(Config {
+        data_dir: dir.path().join("server"),
+        listen: vec![address],
+        public_url: Some(url.clone()),
+        tls: Some(Tls::Files {
+            certificate: certificate.clone(),
+            key: key.clone(),
+        }),
+        ..Config::default()
+    })
+    .await?;
+    let reach = async |roots: &TrustedRoots, transport| {
+        let client = Client::new(&url, roots, transport, Identity::Nobody)?;
+        client.send_as_is(&Call::get("/v1/operations")).await
+    };
+    reach(&first, Transport::Http2).await?;
+    let second = renew()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while reach(&second, Transport::Http2).await.is_err() {
+        assert!(Instant::now() < deadline, "the new certificate was never used");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    reach(&second, Transport::Http3).await?;
+    assert!(reach(&first, Transport::Http2).await.is_err(), "the old certificate is still shown");
+    node.stop().await;
+    Ok(())
+}
+
+struct Authority(std::process::Child);
+
+impl Drop for Authority {
+    fn drop(&mut self) {
+        drop(self.0.kill());
+        drop(self.0.wait());
+    }
+}
+
+async fn read_https(address: SocketAddr, roots: &TrustedRoots, path: &str) -> Any<String> {
+    let connector = TlsConnector::from(outside_client_config(roots, &[b"http/1.1"])?);
+    let name = ServerName::try_from("localhost")?;
+    let mut stream = connector.connect(name, TcpStream::connect(address).await?).await?;
+    let request = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer).await;
+    Ok(answer.split_once("\r\n\r\n").ok_or("no answer")?.1.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Pebble certificate authority; docs/proof.md says how to run it"]
+async fn a_real_authority_gives_a_certificate_and_renews_it() -> Any<()> {
+    let pebble = std::env::var("OAK_TEST_PEBBLE").map_err(|_| "name the program in OAK_TEST_PEBBLE")?;
+    let dir = tempfile::tempdir()?;
+    let made = self_signed(vec!["localhost".to_string()])?;
+    let (certificate, key) = (dir.path().join("authority.pem"), dir.path().join("authority.key"));
+    std::fs::write(&certificate, &made.certificate_pem)?;
+    std::fs::write(&key, &made.key_pem)?;
+    let own_roots = TrustedRoots::from_pem(made.certificate_pem.as_bytes())?;
+    let (desk, office, address) = (free_address()?, free_address()?, free_address()?);
+    let settings = json!({ "pebble": {
+        "listenAddress": desk.to_string(), "managementListenAddress": office.to_string(),
+        "certificate": certificate, "privateKey": key,
+        "httpPort": 1, "tlsPort": address.port(), "ocspResponderURL": "",
+        "profiles": { "default": { "description": "short", "validityPeriod": 80 } },
+    } });
+    let file = dir.path().join("authority.json");
+    std::fs::write(&file, settings.to_string())?;
+    let log = std::fs::File::create(dir.path().join("log"))?;
+    let _authority = Authority(
+        std::process::Command::new(pebble)
+            .arg("-config")
+            .arg(&file)
+            .env("PEBBLE_VA_NOSLEEP", "1")
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let root = loop {
+        match read_https(office, &own_roots, "/roots/0").await {
+            Ok(root) => break TrustedRoots::from_pem(root.as_bytes())?,
+            Err(error) if Instant::now() > deadline => return Err(error),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+
+    let url = format!("https://localhost:{}", address.port());
+    let node = Node::start(Config {
+        data_dir: dir.path().join("server"),
+        listen: vec![address],
+        public_url: Some(url.clone()),
+        allow_private_networks: true,
+        tls: Some(Tls::Acme(Acme {
+            directory: format!("https://localhost:{}/dir", desk.port()),
+            agree_to_terms: true,
+            contact: Vec::new(),
+            names: vec!["localhost".to_string()],
+            trust: Some(certificate),
+        })),
+        ..Config::default()
+    })
+    .await?;
+    let reach = async |transport| {
+        let client = Client::new(&url, &root, transport, Identity::Nobody)?;
+        client.send_as_is(&Call::get("/v1/operations")).await
+    };
+    let told = || std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while reach(Transport::Http2).await.is_err() {
+        assert!(Instant::now() < deadline, "no certificate came: {}", told());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    reach(Transport::Http3).await?;
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(100) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let reached = reach(Transport::Http2).await;
+        assert!(reached.is_ok(), "after {:?}: {}", began.elapsed(), told());
+    }
+    node.stop().await;
     Ok(())
 }

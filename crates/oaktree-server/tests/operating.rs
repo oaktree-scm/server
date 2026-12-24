@@ -20,6 +20,7 @@ async fn every_alert_watches_something_a_server_reports() -> Any<()> {
         nodes: 3,
         shards: 2,
         settings: "",
+        ..Shape::default()
     };
     let servers = Processes::start(binary, &shape).await?;
     servers.nodes[0].register("ana").await?;

@@ -4,10 +4,12 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
+use oaktree_server::config::Bucketed;
 use http::{HeaderMap, Method, StatusCode, Uri};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -17,6 +19,27 @@ use tokio::task::JoinHandle;
 const PAGE: usize = 100;
 pub const NAME: &str = "contents";
 pub const KEY_ID: &str = "oak-test-key";
+pub const SECRET: &str = "not a real secret";
+
+pub fn bucketed(url: &str, dir: &Path, prefix: &str) -> Any<Bucketed> {
+    let secret = dir.join("bucket.secret");
+    std::fs::write(&secret, SECRET)?;
+    Ok(Bucketed {
+        bucket: NAME.to_string(),
+        prefix: prefix.to_string(),
+        region: "test-1".to_string(),
+        endpoint: Some(url.to_string()),
+        access_key_id: Some(KEY_ID.to_string()),
+        secret_access_key_file: Some(secret),
+        trust: None,
+        allow_http: true,
+    })
+}
+
+pub fn real_bucket() -> Any<String> {
+    let reason = "name an S3 server in OAK_TEST_BUCKET; docs/proof.md says how to start one";
+    Ok(std::env::var("OAK_TEST_BUCKET").map_err(|_| reason)?)
+}
 
 type Files = BTreeMap<String, (Bytes, DateTime<Utc>)>;
 

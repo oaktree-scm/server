@@ -38,6 +38,11 @@ oak-server cluster remove 4815162342 --lost --config /etc/oak/server.toml
 - `remove` moves everything away first. Wait until the server is gone from the status before you turn it off.
 - Use `--lost` only when a server will never come back. The others then make new copies from what they hold.
 - Every server scans all records every six hours to find unused objects.
+- A server may come back at another address: change its `cluster.listen` (or `cluster.advertise`) and start it. It tells the others by itself, as long as one of them is still where it was. If all of them can move at once, put names instead of numbers in `cluster.advertise` and `join`.
+
+## Servers in different cities
+
+Every write waits until two of three servers have it, so distance costs time. With 15 ms one way between all servers and one packet in two hundred lost, landing a change takes a little over half a second. In one city it takes a few hundredths. If one server is far away, the other two answer for it, so keep two close together and the third somewhere else.
 
 ## When a shard has no leader
 
