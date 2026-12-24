@@ -5,10 +5,12 @@ use crate::{PlatformError, PlatformService};
 use oaktree_auth::{Action, AuthError, Caller, Permit, Scope, Ttl, audit_permit};
 use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
 use oaktree_storage::{Committed, LARGEST_PAGE, NewEvent, Transaction};
-use schemars::{JsonSchema, Schema};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde::de::{DeserializeOwned, Error};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::marker::PhantomData;
 use url::form_urlencoded::Serializer;
 
 const IDEMPOTENCY: &str = "log.idempotency";
@@ -598,6 +600,54 @@ pub fn add_text_argument(
         return Err(refuse("given more than once".to_string()));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct Changes<T> {
+    fields: Map<String, Value>,
+    #[serde(skip)]
+    of: PhantomData<T>,
+}
+
+impl<T: Serialize + DeserializeOwned> Changes<T> {
+    pub fn apply(&self, to: &T) -> Result<T, serde_json::Error> {
+        let mut whole = serde_json::to_value(to)?;
+        if let Value::Object(whole) = &mut whole {
+            whole.extend(self.fields.clone());
+        }
+        serde_json::from_value(whole)
+    }
+}
+
+impl<'de, T: Default + Serialize + DeserializeOwned> Deserialize<'de> for Changes<T> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let changes = Self {
+            fields: Map::deserialize(input)?,
+            of: PhantomData,
+        };
+        changes.apply(&T::default()).map_err(D::Error::custom)?;
+        Ok(changes)
+    }
+}
+
+impl<T: JsonSchema> JsonSchema for Changes<T> {
+    fn schema_name() -> Cow<'static, str> {
+        format!("ChangesTo{}", T::schema_name()).into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = T::json_schema(generator);
+        schema.remove("required");
+        schema.remove("default");
+        if let Some(Value::Object(fields)) = schema.get_mut("properties") {
+            for field in fields.values_mut().filter_map(Value::as_object_mut) {
+                field.remove("default");
+            }
+        }
+        schema.insert("description".to_string(), "What you leave out stays as it is".into());
+        schema
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -61,7 +61,7 @@ fn two_people_review_and_land_a_stack() -> TestResult {
     assert_eq!(kind_of(world.call(&ben, "repo.get", at.clone())), Some(ErrorKind::NotFound));
     let invited = world.call(&ben, "invitation.list", json!({}))?;
     let org_id = &invited["items"][0]["org_id"];
-    world.call(&ben, "invitation.answer", json!({ "org_id": org_id, "accept": true }))?;
+    world.call(&ben, "invitation.answer", json!({ "from": org_id }))?;
     world.call(&ben, "repo.get", at.clone())?;
 
     let first = world.change(&ana, "acme", "app", None, &[("src/a.rs", Some("fn a() {}\n"))])?;

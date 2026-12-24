@@ -33,7 +33,9 @@ pub struct Issue {
     pub labels: BTreeSet<String>,
     pub assignees: BTreeSet<String>,
     pub milestone: Option<String>,
-    pub closed_by: Vec<ObjectId>,
+    pub closed_by: Option<String>,
+    #[schemars(description = "Changes that said they fix it")]
+    pub fixed_by: Vec<ObjectId>,
     pub comments: u64,
     pub created_at_ns: i64,
     pub updated_at_ns: i64,
@@ -124,7 +126,8 @@ impl Run for CreateIssue {
             labels: self.labels.clone(),
             assignees: self.assignees.clone(),
             milestone: self.milestone.clone(),
-            closed_by: Vec::new(),
+            closed_by: None,
+            fixed_by: Vec::new(),
             comments: 0,
             created_at_ns: cx.now_ns,
             updated_at_ns: cx.now_ns,
@@ -238,7 +241,9 @@ impl Run for UpdateIssue {
         }
         if let Some(state) = self.state {
             issue.state = state;
-            issue.closed_at_ns = (state == IssueState::Closed).then_some(cx.now_ns);
+            let is_closed = state == IssueState::Closed;
+            issue.closed_at_ns = is_closed.then_some(cx.now_ns);
+            issue.closed_by = is_closed.then(|| cx.actor().to_string());
         }
         issue.updated_at_ns = cx.now_ns;
         cx.tx.put(ISSUES, &numbered(&repo_id, self.number), &issue)?;
@@ -343,7 +348,7 @@ pub fn close_referenced(
     tx: &mut Transaction,
     repo_id: &str,
     text: &str,
-    changeset: ObjectId,
+    (by, changeset): (&str, ObjectId),
     now_ns: i64,
 ) -> Result<(), PlatformError> {
     for number in closing_references(text) {
@@ -353,9 +358,10 @@ pub fn close_referenced(
         };
         issue.state = IssueState::Closed;
         issue.closed_at_ns = Some(now_ns);
+        issue.closed_by = Some(by.to_string());
         issue.updated_at_ns = now_ns;
-        if !issue.closed_by.contains(&changeset) {
-            issue.closed_by.push(changeset);
+        if !issue.fixed_by.contains(&changeset) {
+            issue.fixed_by.push(changeset);
         }
         tx.put(ISSUES, &place, &issue)?;
     }

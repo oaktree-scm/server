@@ -112,7 +112,7 @@ impl Run for ListRefs {
             .into_iter()
             .map(|(name, target)| {
                 let info = RefInfo {
-                    protected: repo.is_protected(&name),
+                    protected: repo.is_protected(&name) || name.starts_with(TAGS),
                     name: name.clone(),
                     target,
                 };
@@ -168,6 +168,12 @@ impl Run for SetRef {
         let id = cx.target().id.clone();
         let repo = require_repo(cx.tx, &id)?;
         let held = cx.tx.ref_target(&id, &self.name)?;
+        let limited = !cx.permit.token().claims.limits.write_paths.is_empty();
+        if limited && (is_tag || held.is_some()) {
+            return Err(PlatformError::Blocked(
+                "this token may only change some paths, so it can't tag, move or delete".to_string(),
+            ));
+        }
         let protected = repo.is_protected(&self.name) || is_tag;
         if protected && held.is_some() {
             if !self.force || !cx.permit.may(Permissions::ADMIN_REPO) || !cx.permit.is_person() {

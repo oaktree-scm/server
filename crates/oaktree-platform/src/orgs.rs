@@ -1,7 +1,7 @@
 use crate::directory::{
     claim_org_name, forward_org_name, repo_id_by_name, repo_ids_by_name, validate_slug,
 };
-use crate::operation::{Cx, Page, Run, list_page};
+use crate::operation::{Changes, Cx, Page, Run, list_page};
 use crate::proposals::check_guard_list;
 use crate::{PlatformError, operation};
 use oaktree_auth::{
@@ -21,6 +21,7 @@ const TEAMS: &str = "sys.teams";
 const TEAM_MEMBERSHIPS: &str = "sys.team_memberships";
 const FLEETS: &str = "sys.fleets";
 const INVITATIONS: &str = "sys.invitations";
+const INVITED: &str = "sys.invited";
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -80,6 +81,10 @@ pub struct AgentPolicy {
     #[serde(default)]
     pub allowed_models: Vec<String>,
     pub ceiling: Permissions,
+    #[serde(default)]
+    #[schemars(description = "An agent's approval counts; otherwise only a person's does")]
+    pub approvals_count: bool,
+    #[schemars(description = "An agent can't approve for the person it works for")]
     pub approvals_need_other_sponsor: bool,
     pub fenced_paths_need_person: bool,
 }
@@ -93,6 +98,7 @@ impl Default for AgentPolicy {
                 .permissions()
                 .union(Permissions::RELEASES)
                 .union(Permissions::DEPLOYMENTS),
+            approvals_count: false,
             approvals_need_other_sponsor: true,
             fenced_paths_need_person: true,
         }
@@ -379,6 +385,12 @@ pub fn disband(tx: &mut Transaction, org_id: &str) -> Result<(), PlatformError> 
     Ok(())
 }
 
+fn invite(tx: &mut Transaction, invitation: &Invitation) -> Result<(), PlatformError> {
+    let Invitation { account, org_id, .. } = invitation;
+    tx.put(INVITATIONS, &format!("{account}/{org_id}"), invitation)?;
+    Ok(tx.put(INVITED, &format!("{org_id}/{account}"), invitation)?)
+}
+
 pub fn invitations_of(
     tx: &mut Transaction,
     account: &str,
@@ -393,6 +405,7 @@ pub fn withdraw_invitation(
     account: &str,
     org_id: &str,
 ) -> Result<(), PlatformError> {
+    tx.delete(INVITED, &format!("{org_id}/{account}"))?;
     Ok(tx.delete(INVITATIONS, &format!("{account}/{org_id}"))?)
 }
 
@@ -427,7 +440,7 @@ operation! {
         #[serde(default)]
         display_name: Option<String>,
         #[serde(default)]
-        agent_policy: Option<AgentPolicy>,
+        agent_policy: Option<Changes<AgentPolicy>>,
         #[serde(default)]
         #[schemars(description = "Operations that need a second person, such as 'repo.set_policy'")]
         second_person: Option<BTreeSet<String>>,
@@ -452,12 +465,13 @@ impl Run for UpdateOrg {
         if let Some(name) = &self.display_name {
             org.display_name.clone_from(name);
         }
-        if let Some(policy) = &self.agent_policy {
+        if let Some(changes) = &self.agent_policy {
+            let policy = changes.apply(&org.agent_policy)?;
             org.agent_policy = AgentPolicy {
                 ceiling: policy
                     .ceiling
                     .without(Permissions::PLATFORM.union(Permissions::ACCOUNT)),
-                ..policy.clone()
+                ..policy
             };
         }
         if let Some(names) = &self.second_person {
@@ -540,11 +554,7 @@ impl Run for SetMember {
             invited_by: cx.actor().to_string(),
             invited_at_ns: cx.now_ns,
         };
-        cx.tx.put(
-            INVITATIONS,
-            &format!("{}/{}", account.id, org.id),
-            &invitation,
-        )?;
+        invite(cx.tx, &invitation)?;
         cx.emit("member.invited", json!({ "account": account.id, "role": self.role }))?;
         Ok(MemberChange::Invited(invitation))
     }
@@ -621,9 +631,13 @@ impl Run for ListInvitations {
 }
 
 operation! {
-    "invitation.answer" Post "/v1/invitations/{org_id}" "Accept or decline an invitation"
+    "invitation.answer" Post "/v1/invitations/{from}"
+    "Join an organization that invited you, or decline"
     struct AnswerInvitation {
-        org_id: String,
+        #[schemars(description = "The organization that invited you")]
+        from: String,
+        #[serde(default = "yes")]
+        #[schemars(description = "'--accept false' declines")]
         accept: bool,
     }
     AccountScope ManageAccount => Option<Member>
@@ -632,12 +646,17 @@ operation! {
 impl Run for AnswerInvitation {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Option<Member>, PlatformError> {
         let account = account_of(cx.permit.subject())?.to_string();
-        let key = format!("{account}/{}", self.org_id);
-        let invitation: Invitation = cx
-            .tx
-            .get(INVITATIONS, &key)?
-            .ok_or_else(|| PlatformError::NotFound("that invitation".to_string()))?;
-        cx.tx.delete(INVITATIONS, &key)?;
+        let mut invitation = None;
+        for open in invitations_of(cx.tx, &account)? {
+            let is_from = require_org(cx.tx, &open.org_id).is_ok_and(|org| org.slug == self.from);
+            if is_from || open.org_id == self.from {
+                invitation = Some(open);
+            }
+        }
+        let invitation = invitation.ok_or_else(|| {
+            PlatformError::NotFound(format!("an invitation from '{}'", self.from))
+        })?;
+        withdraw_invitation(cx.tx, &account, &invitation.org_id)?;
         if !self.accept {
             return Ok(None);
         }
@@ -647,8 +666,48 @@ impl Run for AnswerInvitation {
             added_by: invitation.invited_by,
             added_at_ns: cx.now_ns,
         };
-        enroll_member(cx.tx, &self.org_id, &member)?;
+        enroll_member(cx.tx, &invitation.org_id, &member)?;
         Ok(Some(member))
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+operation! {
+    "invitation.pending" Get "/v1/orgs/{org}/invitations"
+    "List who was invited to an organization and has not answered"
+    struct PendingInvitations {
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    }
+    org ReadOrg => Page<Invitation>
+}
+
+impl Run for PendingInvitations {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Invitation>, PlatformError> {
+        let prefix = format!("{}/", cx.target().id);
+        list_page(cx.tx, INVITED, &prefix, self.after.as_deref(), self.limit, |_| true)
+    }
+}
+
+operation! {
+    "invitation.withdraw" Delete "/v1/orgs/{org}/invitations/{account}" "Take an invitation back"
+    struct WithdrawInvitation { account: String }
+    org AdminOrg => ()
+}
+
+impl Run for WithdrawInvitation {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
+        let org_id = cx.target().id.clone();
+        if cx.tx.version_of(INVITED, &format!("{org_id}/{}", self.account))?.is_none() {
+            return Err(PlatformError::NotFound(format!("an invitation for '{}'", self.account)));
+        }
+        withdraw_invitation(cx.tx, &self.account, &org_id)?;
+        cx.emit("invitation.withdrawn", json!({ "account": self.account }))
     }
 }
 

@@ -27,6 +27,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 const LOOK_FOR_NEW_KEYS: Duration = Duration::from_secs(10);
+const TURN_CHECK: Duration = Duration::from_secs(5);
 const OPERATOR_CODE: &str = "operator.code";
 
 pub struct Node {
@@ -138,24 +139,26 @@ pub fn back_up_once(
 async fn back_up(app: Arc<App>, settings: Backups, root: Arc<RootKey>) {
     let every = Duration::from_secs(u64::from(settings.every_minutes.max(1)) * 60);
     loop {
-        if app.does_shared_work() {
-            let (service, root, own) =
-                (Arc::clone(&app.service), Arc::clone(&root), settings.clone());
-            let done = match open_vault(&settings).await {
-                Ok(vault) => tokio::task::spawn_blocking(move || {
-                    back_up_once(&service, vault.as_ref(), &root, &own)
-                })
-                .await,
-                Err(error) => Ok(Err(error)),
-            };
-            match done {
-                Ok(Ok((name, saved, pruned))) => {
-                    app.backed_up_at.store(now_ns(), Ordering::Relaxed);
-                    tracing::info!(name, ?saved, pruned, "took a backup");
-                }
-                Ok(Err(error)) => tracing::error!(%error, "a backup failed"),
-                Err(error) => tracing::error!(%error, "a backup crashed"),
+        if !app.does_shared_work() {
+            tokio::time::sleep(TURN_CHECK).await;
+            continue;
+        }
+        let (service, root, own) =
+            (Arc::clone(&app.service), Arc::clone(&root), settings.clone());
+        let done = match open_vault(&settings).await {
+            Ok(vault) => tokio::task::spawn_blocking(move || {
+                back_up_once(&service, vault.as_ref(), &root, &own)
+            })
+            .await,
+            Err(error) => Ok(Err(error)),
+        };
+        match done {
+            Ok(Ok((name, saved, pruned))) => {
+                app.backed_up_at.store(now_ns(), Ordering::Relaxed);
+                tracing::info!(name, ?saved, pruned, "took a backup");
             }
+            Ok(Err(error)) => tracing::error!(%error, "a backup failed"),
+            Err(error) => tracing::error!(%error, "a backup crashed"),
         }
         tokio::time::sleep(every).await;
     }

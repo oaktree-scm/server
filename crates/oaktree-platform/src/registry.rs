@@ -42,6 +42,8 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         Entry::of::<orgs::RemoveMember>(),
         Entry::of::<orgs::ListInvitations>(),
         Entry::of::<orgs::AnswerInvitation>(),
+        Entry::of::<orgs::PendingInvitations>(),
+        Entry::of::<orgs::WithdrawInvitation>(),
         Entry::of::<orgs::SetTeam>(),
         Entry::of::<orgs::ListTeams>(),
         Entry::of::<orgs::DeleteTeam>(),

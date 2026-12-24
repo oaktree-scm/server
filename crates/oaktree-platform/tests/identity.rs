@@ -284,7 +284,7 @@ fn an_account_and_its_organizations_can_be_deleted() -> TestResult {
     world.call(&ana, "member.set", set)?;
     let invited = world.call(&bob, "invitation.list", json!({}))?;
     let org_id = invited["items"][0]["org_id"].clone();
-    world.call(&bob, "invitation.answer", json!({ "org_id": org_id, "accept": true }))?;
+    world.call(&bob, "invitation.answer", json!({ "from": org_id }))?;
     world.call(&ana, "repo.create", json!({ "org": "acme", "name": "app" }))?;
     world.call(&ana, "repo.create", json!({ "org": "ana", "name": "own" }))?;
 

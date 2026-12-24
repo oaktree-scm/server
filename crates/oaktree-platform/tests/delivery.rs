@@ -54,7 +54,7 @@ fn shop() -> Any<Shop> {
     world.call(&ana, "member.set", json!({ "org": "acme", "account": "ben", "role": "owner" }))?;
     let invited = world.call(&ben, "invitation.list", json!({}))?;
     let org = &invited["items"][0]["org_id"];
-    world.call(&ben, "invitation.answer", json!({ "org_id": org, "accept": true }))?;
+    world.call(&ben, "invitation.answer", json!({ "from": org }))?;
     Ok(Shop {
         world,
         ana,

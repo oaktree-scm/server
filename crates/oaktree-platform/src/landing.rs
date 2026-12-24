@@ -11,7 +11,9 @@ use crate::pipeline_spec::Trigger;
 use crate::pipelines::{Purpose, Scheduler, Start};
 use crate::orgs::{AgentPolicy, load_team, require_org};
 use crate::repos::{Repo, RepoPolicy, branch_ref, require_repo};
-use crate::reviews::{Review, Verdict, VerdictKind, load_review, mark_landed, open_comments, verdicts};
+use crate::reviews::{
+    Review, Verdict, VerdictKind, load_review, mark_landed, open_comments, open_review_of, verdicts,
+};
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{
     AuthError, Caller, Identity, Land, Permissions, Permit, RepoName, RepoRef,
@@ -331,7 +333,8 @@ impl PlatformService {
                 };
                 record_landing(tx, &repo.id, &step)?;
                 if landing.target_ref == format!("heads/{}", repo.default_branch) {
-                    close_referenced(tx, &repo.id, &text, last.landed_id, now_ns)?;
+                    let by = (permit.actor(), last.landed_id);
+                    close_referenced(tx, &repo.id, &text, by, now_ns)?;
                 }
                 let detail = json!({
                     "branch": landing.target_ref,
@@ -634,7 +637,8 @@ impl Rules<'_> {
                 }
                 VerdictKind::Approve => {}
             }
-            let counts = !authors.contains(&verdict.reviewer)
+            let counts = (verdict.is_person || agents.approvals_count)
+                && !authors.contains(&verdict.reviewer)
                 && is_independent(&verdict, review, &self.repo.policy, agents)
                 && self.may_still_approve(tx, &verdict)?;
             if counts {
@@ -682,7 +686,11 @@ impl Rules<'_> {
                 if policy.resolve_comments_first
                     && open_comments(tx, &self.repo.id, review.number)? > 0
                 {
-                    return Err(blocked("some review comments are not resolved"));
+                    return Err(blocked(format!(
+                        "review {0} has comments that are not resolved; see 'review list-comments \
+                         {0}' and 'review resolve-comment {0} <id>'",
+                        review.number
+                    )));
                 }
                 self.gather_approvals(tx, review, &agents)?
             }
@@ -695,10 +703,16 @@ impl Rules<'_> {
             .approvals_needed
             .max(usize::from(policy.independent_reviewer));
         if approvals.everyone.len() < needed {
-            return Err(blocked(format!(
-                "this needs {needed} approvals and has {}",
-                approvals.everyone.len()
-            )));
+            let given = approvals.everyone.len();
+            return Err(blocked(match review {
+                Some(review) => {
+                    format!("review {} has {given} of the {needed} approvals it needs", review.number)
+                }
+                None => format!(
+                    "changes on this branch need {needed} approvals; ask for them with 'propose', \
+                     or 'propose --review <number>' for a new version of a review"
+                ),
+            }));
         }
         let fenced = touched
             .iter()
@@ -775,14 +789,19 @@ operation! {
 impl Run for LandChanges {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<LandReport, PlatformError> {
         let repo_id = cx.target().id.clone();
+        let target_ref = branch_ref(&self.branch)?;
+        let review = open_review_of(cx.tx, &repo_id, &target_ref, &self.changes)?;
         let landing = StackLanding {
             org: self.org.clone(),
             repo: self.repo.clone(),
-            target_ref: branch_ref(&self.branch)?,
+            target_ref,
             stack: cx.service.load_stack(cx.tx, &repo_id, &self.changes)?,
-            submitted_by: cx.actor().to_string(),
+            submitted_by: match &review {
+                Some(review) => review.author.clone(),
+                None => cx.actor().to_string(),
+            },
             via: Via::Request,
-            review: None,
+            review: review.map(|review| review.number),
             dry_run: cx.dry_run,
         };
         cx.service.land(cx.caller, &landing, cx.now_ns)

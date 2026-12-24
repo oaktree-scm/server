@@ -71,6 +71,26 @@ impl Process {
         Ok(())
     }
 
+    pub fn finish(&self, patience: Duration) -> Any<()> {
+        self.signal("-TERM")?;
+        let Some(mut process) = self.running.lock().map_err(|_| "poisoned")?.take() else {
+            return Err("it is not running".into());
+        };
+        let deadline = Instant::now() + patience;
+        loop {
+            match process.try_wait()? {
+                Some(status) if status.success() => return Ok(()),
+                Some(status) => return Err(format!("it stopped with {status}").into()),
+                None if Instant::now() > deadline => {
+                    process.kill()?;
+                    process.wait()?;
+                    return Err(format!("it did not stop within {patience:?}").into());
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
     pub fn id(&self) -> Option<u32> {
         self.running.lock().ok()?.as_ref().map(Child::id)
     }

@@ -207,7 +207,7 @@ fn a_branch_that_moved_is_tested_again() -> TestResult {
     setup.queue(&setup.bob, number)?;
     setup.world.service.work_on_branches(setup.world.now())?;
     let moved = setup.world.change(&setup.alice, "acme", "core", Some(setup.base), &[("b", Some("b\n"))])?;
-    setup.world.call(&setup.alice, "repo.set_policy", at(json!({ "policy": {} })))?;
+    setup.world.call(&setup.alice, "repo.set_policy", at(json!({ "policy": { "merge_queue": false } })))?;
     setup.land(&setup.alice, moved)?;
     setup.world.call(&setup.alice, "repo.set_policy", at(json!({ "policy": { "merge_queue": true } })))?;
     let tested = setup.settle(|_| false)?;
@@ -273,7 +273,7 @@ fn nothing_is_undone_in_the_name_of_someone_who_lost_access() -> TestResult {
     setup.world.call(&setup.alice, "member.set", owner)?;
     let org = setup.world.call(&setup.alice, "org.get", json!({ "org": "acme" }))?;
     let org = org["org"]["id"].as_str().or(org["id"].as_str()).unwrap_or_default();
-    let joined = json!({ "org_id": org, "accept": true });
+    let joined = json!({ "from": org });
     setup.world.call(&setup.bob, "invitation.answer", joined)?;
     let policy = json!({ "policy": { "revert_broken": true } });
     setup.world.call(&setup.bob, "repo.set_policy", at(policy))?;

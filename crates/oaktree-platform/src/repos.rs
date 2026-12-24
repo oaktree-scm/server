@@ -4,7 +4,7 @@ use crate::directory::{
     claim_repo_name, find_org, forward_repo_name, load_repo_grant, release_repo_name, validate_slug,
 };
 use crate::objects::share_pool;
-use crate::operation::{Cx, Page, Run, list_page};
+use crate::operation::{Changes, Cx, Page, Run, list_page};
 use crate::orgs::{Role, require_org};
 use crate::pipeline_spec::{check_patterns, matches_any};
 use crate::{PlatformError, PlatformService, operation};
@@ -82,14 +82,21 @@ pub struct RepoPolicy {
         description = "Find and undo the landing that broke a protected branch, in your name"
     )]
     pub revert_broken: bool,
+    #[schemars(description = "How many people have to approve a change")]
     pub approvals_needed: usize,
+    #[schemars(description = "Every comment has to be resolved before landing")]
     pub resolve_comments_first: bool,
+    #[schemars(description = "Someone else has to approve, not an agent of the author")]
     pub independent_reviewer: bool,
+    #[schemars(description = "Only take changes that are signed")]
     pub signed_changes: bool,
+    #[schemars(description = "Only take approvals that are signed")]
     pub signed_approvals: bool,
+    #[schemars(description = "Keep both sides when two changes add lines at the same place")]
     pub automerge_additions: bool,
     #[schemars(description = "Critical paths: never merged automatically, need a person's approval")]
     pub fenced_paths: Vec<RepoPath>,
+    #[schemars(description = "Who has to approve changes under a path")]
     pub path_approvals: Vec<PathApproval>,
     #[schemars(description = "Run pipelines on outside changes without a member approving first")]
     pub run_outside_changes: bool,
@@ -481,18 +488,18 @@ impl Run for UpdateRepo {
 }
 
 operation! {
-    "repo.set_policy" Put "/v1/repos/{org}/{repo}/policy"
-    "Set the rules a change must meet to land"
-    struct SetPolicy { policy: RepoPolicy }
+    "repo.set_policy" Patch "/v1/repos/{org}/{repo}/policy"
+    "Change the rules for landing: approvals, required checks, protected branches, merge queue"
+    struct SetPolicy { policy: Changes<RepoPolicy> }
     repo AdminRepo => Repo
 }
 
 impl Run for SetPolicy {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
-        self.policy.check()?;
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
-        repo.policy = self.policy.clone();
+        repo.policy = self.policy.apply(&repo.policy)?;
+        repo.policy.check()?;
         save_repo(cx.tx, &repo)?;
         allow_repairs(cx.tx, cx.caller, &repo, cx.now_ns)?;
         cx.emit("repo.policy_changed", json!({ "policy": repo.policy }))?;

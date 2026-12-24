@@ -34,6 +34,7 @@ const GRACE: Ttl = Ttl::minutes(10);
 const LOOK_AHEAD: usize = 500;
 const SPREAD: usize = 8;
 const MOST_LOST_RUNNERS: u32 = 3;
+const MOST_LOOKED_AT: usize = 1000;
 const LARGEST_LOG_PART: usize = 512 * 1024;
 const MOST_LOG_PARTS: u32 = 20_000;
 const LONGEST_REASON: usize = 4096;
@@ -381,6 +382,42 @@ fn fits(offer: &LeaseJob, runner: &Runner, queued: &QueuedJob) -> bool {
         && queued.memory_mb <= offer.memory_mb
         && queued.labels.is_subset(&runner.labels)
         && (from_its_own_people || (runner.accepts_untrusted && offer.isolates))
+}
+
+pub fn why_waiting(
+    tx: &mut Transaction,
+    org_id: &str,
+    job: &Job,
+) -> Result<Option<String>, PlatformError> {
+    let Some(place) = job.queued_as.as_ref().filter(|_| job.state == CheckState::Waiting) else {
+        return Ok(None);
+    };
+    let Some(queued) = tx.get::<QueuedJob>(JOB_QUEUE, place)? else {
+        return Ok(None);
+    };
+    let known: Vec<(String, Runner)> = tx.list(RUNNERS, "", None, MOST_LOOKED_AT)?;
+    if known.len() == MOST_LOOKED_AT {
+        return Ok(None);
+    }
+    let mut own = known
+        .iter()
+        .map(|(_, runner)| runner)
+        .filter(|one| !one.paused && one.org_id.as_ref().is_none_or(|owner| owner == org_id))
+        .peekable();
+    if own.peek().is_none() {
+        return Ok(Some("there is no runner yet; 'oak-server guide runners' explains how to add one".to_string()));
+    }
+    let could = |runner: &Runner| {
+        queued.labels.is_subset(&runner.labels)
+            && (runner.accepts_untrusted || (queued.trusted && runner.org_id.is_some()))
+    };
+    Ok((!own.any(could)).then(|| {
+        let labels: Vec<&str> = queued.labels.iter().map(String::as_str).collect();
+        match labels.is_empty() {
+            true => "no runner here may run code from outside".to_string(),
+            false => format!("no runner fits; it needs the labels {}", labels.join(", ")),
+        }
+    }))
 }
 
 fn is_open(tx: &mut Transaction, org_id: &str) -> Result<bool, PlatformError> {

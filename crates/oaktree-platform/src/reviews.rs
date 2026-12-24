@@ -7,10 +7,11 @@ use crate::operation::{Cx, Page, Run, list_page};
 use crate::objects::vouch_for_stack;
 use crate::pipelines::{Purpose, ReviewVersion};
 use crate::repos::{branch_ref, require_repo};
-use crate::{PlatformError, operation};
+use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{AgentPassport, Permissions, Subject};
 use oaktree_core::RepoPath;
 use oaktree_crypto::{HybridSignature, ObjectId};
+use oaktree_derive::TreeStager;
 use oaktree_merge::LandedChangeset;
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
@@ -22,6 +23,7 @@ const REVIEWS: &str = "repo.reviews";
 const COMMENTS: &str = "repo.review_comments";
 const VERDICTS: &str = "repo.verdicts";
 const REVIEWED: &str = "repo.reviewed_changes";
+const PROPOSED: &str = "repo.proposed_changes";
 pub const VERDICT_DOMAIN: &[u8] = b"oaktree.review.verdict.v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -122,7 +124,34 @@ pub fn load_review(
         .ok_or_else(|| PlatformError::NotFound(format!("review {number}")))
 }
 
+fn proposed_place(repo_id: &str, branch: &str, head: &ObjectId) -> String {
+    format!("{repo_id}/{}/{branch}", head.to_hex())
+}
+
+pub fn open_review_of(
+    tx: &mut Transaction,
+    repo_id: &str,
+    branch: &str,
+    changes: &[ObjectId],
+) -> Result<Option<Review>, PlatformError> {
+    let Some(head) = changes.last() else {
+        return Ok(None);
+    };
+    let Some(number) = tx.get(PROPOSED, &proposed_place(repo_id, branch, head))? else {
+        return Ok(None);
+    };
+    let review = load_review(tx, repo_id, number)?;
+    let is_current = review.state == ReviewState::Open
+        && review.branch == branch
+        && review.latest()?.changes == changes;
+    Ok(is_current.then_some(review))
+}
+
 fn save_review(tx: &mut Transaction, repo_id: &str, review: &Review) -> Result<(), PlatformError> {
+    if review.state == ReviewState::Open {
+        let place = proposed_place(repo_id, &review.branch, &review.head()?);
+        tx.put(PROPOSED, &place, &review.number)?;
+    }
     Ok(tx.put(REVIEWS, &numbered(repo_id, review.number), review)?)
 }
 
@@ -526,6 +555,9 @@ impl Run for CommentOnReview {
         }
         let repo_id = cx.target().id.clone();
         let mut review = load_review(cx.tx, &repo_id, self.number)?;
+        if let Some(path) = &self.path {
+            check_place(cx.service, &review, path, self.line)?;
+        }
         let place = numbered(&repo_id, self.number);
         if let Some(earlier) = self.reply_to
             && cx.tx.version_of(COMMENTS, &numbered(&place, earlier))?.is_none()
@@ -550,6 +582,35 @@ impl Run for CommentOnReview {
         cx.emit("review.commented", json!({ "number": self.number, "comment": comment.id }))?;
         Ok(comment)
     }
+}
+
+fn check_place(
+    service: &PlatformService,
+    review: &Review,
+    path: &RepoPath,
+    line: Option<usize>,
+) -> Result<(), PlatformError> {
+    let stager = TreeStager::new(service.cas());
+    let changes = &review.latest()?.changes;
+    let mut sides: Vec<ObjectId> = changes.last().copied().into_iter().collect();
+    if let Some(first) = changes.first() {
+        sides.extend(service.engine().position(first)?.parents.first());
+    }
+    for side in sides {
+        let tree = service.engine().derive_tree_manifest(&side)?;
+        let Some(file) = stager.file_at(Some(&tree), path)? else {
+            continue;
+        };
+        let Some(line) = line else { return Ok(()) };
+        let text = stager.blob_bytes(&file.blob_id)?;
+        if (1..=text.split_inclusive(|byte| *byte == b'\n').count()).contains(&line) {
+            return Ok(());
+        }
+    }
+    Err(PlatformError::Validation(match line {
+        Some(line) => format!("this review has no line {line} in '{path}'"),
+        None => format!("this review has no file '{path}'"),
+    }))
 }
 
 operation! {
