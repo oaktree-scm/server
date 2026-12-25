@@ -17,7 +17,7 @@ use crate::reviews::{
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{
     AuthError, Caller, Identity, Land, Permissions, Permit, RepoName, RepoRef, Subject,
-    audit_permit, find_secrets, load_account,
+    SecretSearch, audit_permit, load_account,
 };
 use oaktree_core::{Changeset, RepoPath};
 use oaktree_crypto::{ObjectId};
@@ -33,6 +33,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+const LARGEST_COMPARED: u64 = 4 << 20;
 const LANDED: &str = "repo.landed";
 const CONTRIBUTIONS: &str = "repo.contributions";
 
@@ -613,9 +614,10 @@ impl Gate<'_> {
                 if !scanned.insert((blob_id, may_be_made_up)) {
                     continue;
                 }
-                let content = self.service.cas().get_blob_bytes(&blob_id)?;
                 let auth = self.service.auth();
-                let mut found = find_secrets(auth, &content);
+                let mut search = SecretSearch::new(auth);
+                self.service.cas().read_blob(&blob_id, &mut |part| search.look(part))?;
+                let mut found = search.finish();
                 found.retain(|secret| secret.live_token_id.is_some() || !may_be_made_up);
                 let Some(first) = found.first() else {
                     continue;
@@ -673,11 +675,14 @@ impl Gate<'_> {
             latest.extend(changeset.mutations.iter());
         }
         for (path, mutation) in latest {
-            let (Some(old), Some((new, mode, _))) =
+            let (Some(old), Some((new, mode, size))) =
                 (stager.file_at(base.as_ref(), path)?, mutation.file_entry())
             else {
                 continue;
             };
+            if old.size.max(size) > LARGEST_COMPARED {
+                continue;
+            }
             let same_logic = old.mode == mode
                 && only_comments_changed(
                     path,

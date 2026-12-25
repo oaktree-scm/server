@@ -678,8 +678,12 @@ fn check_place(
             continue;
         };
         let Some(line) = line else { return Ok(()) };
-        let text = stager.blob_bytes(&file.blob_id)?;
-        if (1..=text.split_inclusive(|byte| *byte == b'\n').count()).contains(&line) {
+        let (mut ended, mut last) = (0, b'\n');
+        service.cas().read_blob(&file.blob_id, &mut |part| {
+            ended += part.iter().filter(|byte| **byte == b'\n').count();
+            last = part.last().copied().unwrap_or(last);
+        })?;
+        if (1..=ended + usize::from(last != b'\n')).contains(&line) {
             return Ok(());
         }
     }
