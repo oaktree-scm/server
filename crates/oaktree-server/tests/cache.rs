@@ -128,6 +128,9 @@ async fn a_cache_answers_only_what_the_main_server_allows() -> Any<()> {
         assert_eq!(fetch(&over_socket, &ids).await?, direct);
         assert_eq!(fetch(&over_tls, &ids).await?, direct);
     }
+    for near in [&over_tls, &over_socket] {
+        assert!(near.session().is_some_and(|held| held.proof_key.is_some()));
+    }
     assert_eq!(held_on_disk(dir.path())?, full);
     let seen = measures(near.node.metrics_address.ok_or("no metrics")?).await?;
     assert_eq!(seen["oak_cache_fetched_total"], direct.len() as f64);

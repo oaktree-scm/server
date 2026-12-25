@@ -1,7 +1,7 @@
 mod support;
 
-use oaktree_auth::{KeyProof, prove_installation};
-use oaktree_crypto::HybridKeypair;
+use oaktree_auth::{KeyProof, ProofKey, ProofKeyRequest, prove_installation};
+use oaktree_crypto::{HybridKemKeypair, HybridKeypair};
 use oaktree_platform::ErrorKind;
 use serde_json::{Map, Value, json};
 use support::office::{Office, at, items, names};
@@ -365,5 +365,20 @@ fn a_session_needs_a_fresh_proof_and_never_exceeds_it() -> TestResult {
     let old = KeyProof::sign_in("ana", &ana.key, world.now())?;
     world.advance(3600);
     assert!(start(&old, json!({})).is_err(), "an old proof worked");
+    Ok(())
+}
+
+#[test]
+fn a_proof_key_goes_only_to_whoever_the_token_belongs_to() -> TestResult {
+    let world = World::new()?;
+    let (ana, ben) = (world.person("ana")?, world.person("ben")?);
+    let ours = HybridKemKeypair::generate()?;
+    let asked = ProofKeyRequest::sign(&ana.key, &ana.token, ours.public_key())?;
+    let asked = serde_json::to_value(asked)?;
+    assert!(world.call(&ben, "token.proof_key", asked.clone()).is_err());
+    let sealed = world.call(&ana, "token.proof_key", asked.clone())?;
+    ProofKey::open(&ana.token, &ours, &serde_json::from_value(sealed)?)?;
+    world.call(&ana, "account.sign_out", json!({}))?;
+    assert_eq!(kind_of(world.call(&ana, "token.proof_key", asked)), Some(ErrorKind::Unauthenticated));
     Ok(())
 }

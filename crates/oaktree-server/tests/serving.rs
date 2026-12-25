@@ -184,11 +184,44 @@ async fn mistakes_get_clear_answers() -> Any<()> {
 
     let session = ana.client.session().ok_or("no session")?;
     let thief = Identity::Token {
-        token: session.token,
+        token: session.issued.token,
         key: None,
     };
     let thief = Client::new(&server.url, &server.roots, Transport::Http2, thief)?;
     assert_eq!(status(thief.ask::<Value>("account.show", json!({})).await), Some(401));
+    server.node.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_soon_proves_its_requests_quickly_and_keeps_doing_so() -> Any<()> {
+    let server = Server::start().await?;
+    let ana = server.person("ana").await?;
+    let show = || ana.ask("account.show", json!({}));
+    let held = || -> Any<_> { Ok(ana.client.session().ok_or("no session")?) };
+    ana.client.resume_session(None);
+    show().await?;
+    assert!(held()?.proof_key.is_none(), "one request is not worth a question");
+    let many = futures_util::future::join_all((0..40).map(|_| show())).await;
+    assert!(many.iter().all(Result::is_ok));
+    show().await?;
+    let first = held()?;
+    assert!(first.proof_key.is_some());
+    show().await?;
+
+    let text = serde_json::to_string(&first)?;
+    let server = server.restart().await?;
+    let again = server.client("ana", &ana.key, Transport::Http2)?;
+    again.resume_session(Some(serde_json::from_str(&text)?));
+    again.ask::<Value>("account.show", json!({})).await?;
+    assert!(again.session().is_some_and(|now| now == first), "it had to start over");
+    again.ask::<Value>("account.sign_out", json!({})).await?;
+    for _ in 0..4 {
+        again.ask::<Value>("account.show", json!({})).await?;
+    }
+    let after = again.session().ok_or("no session")?;
+    assert!(after.issued.token_id != first.issued.token_id);
+    assert!(after.proof_key.is_some_and(|key| Some(key) != first.proof_key));
     server.node.stop().await;
     Ok(())
 }

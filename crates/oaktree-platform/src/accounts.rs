@@ -5,12 +5,12 @@ use crate::repos::add_collaborator;
 use crate::{PlatformError, PlatformService, operation, public_operation};
 use oaktree_auth::{
     Account, AccountKey, AccountKind, AdminRepo, AgentSpec, Binding, Delegation, DeviceLoginStarted, IssuedToken,
-    KeyProof, Narrowing, OrgName, Permissions, RepoName, RepoRef, Subject, Ttl,
+    KeyProof, Narrowing, OrgName, Permissions, ProofKeyRequest, RepoName, RepoRef, Subject, Ttl,
     account_key_name, active_account, approve_device_login, check_sign_in, find_device_login, finish_device_login, load_account,
     random_id, save_account, start_device_login,
 };
 use oaktree_core::RepoPath;
-use oaktree_crypto::HybridPublicKey;
+use oaktree_crypto::{HybridKemPublicKey, HybridPublicKey, HybridSignature, SealedEnvelope};
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -470,6 +470,30 @@ impl Run for CreateToken {
                 },
             },
             cx.now_ns,
+        )?)
+    }
+}
+
+operation! {
+    "token.proof_key" Post "/v1/tokens/proof-key"
+    "Get a key that proves requests made with this token quickly, sealed so that only you can open it"
+    struct AskForProofKey {
+        public_key: HybridPublicKey,
+        seal_to: HybridKemPublicKey,
+        signature: HybridSignature,
+    }
+    TokenScope UseToken => SealedEnvelope, ByItself
+}
+
+impl Run for AskForProofKey {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<SealedEnvelope, PlatformError> {
+        Ok(cx.service.auth().proof_key(
+            cx.permit.token(),
+            &ProofKeyRequest {
+                public_key: self.public_key.clone(),
+                seal_to: self.seal_to.clone(),
+                signature: self.signature.clone(),
+            },
         )?)
     }
 }
