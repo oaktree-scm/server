@@ -171,6 +171,14 @@ impl FakeBucket {
         self.shelf.files().keys().filter(|key| key.starts_with(prefix)).cloned().collect()
     }
 
+    pub fn put(&self, key: &str, bytes: impl Into<Bytes>) {
+        self.shelf.files().insert(key.to_string(), (bytes.into(), Utc::now()));
+    }
+
+    pub fn take(&self, key: &str) -> Option<Bytes> {
+        self.shelf.files().remove(key).map(|(bytes, _)| bytes)
+    }
+
     pub fn age(&self, by: Duration) {
         for (_, at) in self.shelf.files().values_mut() {
             *at -= by;

@@ -1,5 +1,5 @@
 use oaktree_server::backing::{found_cluster, move_to_bucket};
-use oaktree_server::config::Config;
+use oaktree_server::config::{Bucketed, Config};
 use oaktree_platform::PlatformError;
 use oaktree_server::bucket::Tidied;
 use oaktree_server::now_ns;
@@ -190,6 +190,77 @@ async fn contents_live_in_a_bucket_and_unused_ones_are_removed_carefully() -> An
     fake.age(DAY * 8);
     assert_eq!(tidy(&server, false, now_ns()).await?.purged, 1);
     assert_eq!((fake.keys("oak/trash/").len(), fake.keys("oak/objects/").len()), (0, before - 1));
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_does_not_start_on_a_bucket_it_cannot_use() -> Any<()> {
+    let (fake, dir) = (FakeBucket::start().await?, tempfile::tempdir()?);
+    let newer = "{\"format\":\"oak objects\",\"version\":2}\n";
+    fake.put("newer/oak.json", newer);
+    let (absent, empty) = (dir.path().join("absent.pem"), dir.path().join("empty.pem"));
+    std::fs::write(&empty, "not a certificate\n")?;
+    let good = || bucketed(&fake.url, dir.path(), "oak");
+    let wrong = [
+        (Bucketed { prefix: "newer".to_string(), ..good()? }, "a version of Oak this one does not know"),
+        (Bucketed { secret_access_key_file: Some(absent.clone()), ..good()? }, "absent.pem"),
+        (Bucketed { trust: Some(absent), ..good()? }, "absent.pem"),
+        (Bucketed { trust: Some(empty), ..good()? }, "holds no certificate"),
+        (Bucketed { access_key_id: Some("somebody".to_string()), ..good()? }, "403"),
+        (Bucketed { bucket: "another".to_string(), ..good()? }, "404"),
+    ];
+    for (settings, reason) in wrong {
+        let told = format!("{settings:?}");
+        let started = Server::start_with(|config| config.objects = Some(settings)).await;
+        let refused = started.err().ok_or("it started")?.to_string();
+        assert!(refused.contains(reason), "{told}: {refused}");
+    }
+    assert_eq!(fake.keys(""), ["newer/oak.json"]);
+    assert_eq!(fake.take("newer/oak.json").as_deref(), Some(newer.as_bytes()));
+    let bucket = good()?;
+    Server::start_with(|config| config.objects = Some(bucket)).await?.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_object_in_a_bucket_is_never_given_out() -> Any<()> {
+    let (fake, keys) = (FakeBucket::start().await?, tempfile::tempdir()?);
+    let bucket = bucketed(&fake.url, keys.path(), "oak")?;
+    let server = Server::start_with(|config| config.objects = Some(bucket)).await?;
+    let ana = server.person("ana").await?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
+    let names = ["swapped", "short", "flipped", "gone", "whole"];
+    let files = names.map(|name| (name, Some(name.as_bytes())));
+    ana.land("ana", "app", Bench::default().change("ana", &ana.key, None, &files, "One")?).await?;
+    let (dir, config) = server.stop().await;
+    std::fs::remove_dir_all(config.data_dir.join("objects"))?;
+
+    let key = |name: &str| {
+        let id = RawCasWireFrame::plain(ObjectKind::Chunk, name.as_bytes().to_vec()).id.to_hex();
+        format!("oak/objects/{}/{id}", &id[..2])
+    };
+    let take = |name: &str| fake.take(&key(name)).ok_or(format!("{name} is not in the bucket"));
+    let [swapped, short, flipped, gone, whole] = names.map(take);
+    let (swapped, short, flipped, gone, whole) = (swapped?, short?, flipped?, gone?, whole?);
+    let mut bytes = flipped.to_vec();
+    let place = bytes.windows(7).position(|part| part == b"flipped").ok_or("it is packed")?;
+    bytes[place] ^= 1;
+    fake.put(&key("swapped"), whole.clone());
+    fake.put(&key("short"), short.slice(..short.len() / 2));
+    fake.put(&key("flipped"), bytes);
+    fake.put(&key("whole"), whole);
+    let server = Server::open_in(dir, config).await?;
+    let ana = at(&server, &ana)?;
+    for name in &names[..4] {
+        let seen = read(&ana, name).await;
+        assert!(seen.is_err(), "{name}: {seen:?}");
+    }
+    assert_eq!(read(&ana, "whole").await?, "whole");
+    for (name, good) in names.iter().zip([swapped, short, flipped, gone]) {
+        fake.put(&key(name), good);
+        assert_eq!(read(&ana, name).await?, *name, "it is found again once it is repaired");
+    }
     server.stop().await;
     Ok(())
 }

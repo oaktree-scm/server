@@ -8,8 +8,11 @@ use oaktree_platform::{PlatformError, PlatformService};
 use oaktree_storage::free_space;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tokio::time::timeout;
 
 pub const METRICS_TYPE: &str = "text/plain; version=0.0.4";
+const TIME_TO_ANSWER: Duration = Duration::from_secs(5);
 
 pub async fn live() -> &'static str {
     "alive\n"
@@ -28,7 +31,7 @@ async fn answers(app: &App) -> bool {
     let look = |service: &PlatformService| -> Result<u64, PlatformError> {
         service.catalog().look(|tx| Ok(tx.revision_for("sys.accounts", "")?))
     };
-    app.work(look).await.is_ok()
+    timeout(TIME_TO_ANSWER, app.work(look)).await.is_ok_and(|answer| answer.is_ok())
 }
 
 pub async fn ready(State(app): State<Arc<App>>) -> Response {
@@ -135,15 +138,15 @@ fn of_shared_work(app: &App) -> Vec<Measure> {
             "When this server last finished a backup",
             seconds(backed_up_at),
         ),
-        gauge(
-            "oak_backup_missing_objects",
-            "Objects that could not be read for the last backup",
-            app.backup_misses.load(Ordering::Relaxed) as f64,
-        ),
     ];
     if !app.does_shared_work() {
         return all;
     }
+    all.push(gauge(
+        "oak_backup_missing_objects",
+        "Objects that could not be read for the last backup",
+        app.backup_misses.load(Ordering::Relaxed) as f64,
+    ));
     match app.service.backlog(now_ns()) {
         Ok(backlog) => all.extend([
             gauge("oak_jobs_waiting", "Jobs waiting for a runner", count(backlog.jobs.waiting)),

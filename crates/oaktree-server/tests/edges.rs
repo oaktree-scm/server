@@ -2,21 +2,29 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use http::Method;
 use oaktree_client::{Call, Client, ClientError, Identity, Reply, Transport};
-use oaktree_crypto::{HybridKeypair, TrustedRoots, outside_client_config, self_signed, sha256_hex};
+use oaktree_crypto::{
+    HybridKeypair, SelfSigned, TrustedRoots, certified_key, outside_client_config, self_signed,
+    sha256_hex,
+};
 use oaktree_platform::egress::{Egress, EgressRules, Outbound};
 use oaktree_server::egress::Outside;
 use oaktree_server::Node;
 use oaktree_server::config::{Acme, Config, Tls};
+use oaktree_testing::together::founded;
 use oaktree_testing::{Any, Server, free_address};
+use quinn::crypto::rustls::QuicClientConfig;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::sign::SingleCertAndKey;
+use rustls::{AlertDescription, NamedGroup};
 use rustls_pki_types::ServerName;
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio_rustls::TlsConnector;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 fn status<T>(result: Result<T, ClientError>) -> Option<u16> {
     result.err().and_then(|error| error.status())
@@ -117,23 +125,131 @@ async fn container_tools_can_push_and_pull() -> Any<()> {
     Ok(())
 }
 
+struct TlsVersion {
+    version: &'static rustls::SupportedProtocolVersion,
+    groups: &'static [NamedGroup],
+}
+
+const EVERY_GROUP: &[NamedGroup] =
+    &[NamedGroup::X25519MLKEM768, NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1];
+
+impl TlsVersion {
+    fn new(
+        version: &'static rustls::SupportedProtocolVersion,
+        groups: &'static [NamedGroup],
+    ) -> Self {
+        Self { version, groups }
+    }
+
+    fn provider(&self) -> Arc<CryptoProvider> {
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups.retain(|group| self.groups.contains(&group.name()));
+        Arc::new(provider)
+    }
+
+    fn client(&self, trusted: &TrustedRoots, protocols: &[&[u8]]) -> Any<rustls::ClientConfig> {
+        let mut config = rustls::ClientConfig::builder_with_provider(self.provider())
+            .with_protocol_versions(&[self.version])?
+            .with_root_certificates(roots(trusted)?)
+            .with_no_client_auth();
+        config.alpn_protocols = protocols.iter().map(|name| name.to_vec()).collect();
+        Ok(config)
+    }
+
+    fn server(&self, made: &SelfSigned) -> Any<rustls::ServerConfig> {
+        let key = certified_key(made.certificate_pem.as_bytes(), made.key_pem.as_bytes())?;
+        let mut config = rustls::ServerConfig::builder_with_provider(self.provider())
+            .with_protocol_versions(&[self.version])?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(Arc::unwrap_or_clone(key))));
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        Ok(config)
+    }
+}
+
+fn old_clients(trusted: &TrustedRoots) -> Any<[(Arc<rustls::ClientConfig>, AlertDescription); 3]> {
+    let client = |version, groups| -> Any<Arc<rustls::ClientConfig>> {
+        Ok(Arc::new(TlsVersion::new(version, groups).client(trusted, &[])?))
+    };
+    let curves = &[NamedGroup::secp256r1, NamedGroup::secp384r1];
+    Ok([
+        (client(&rustls::version::TLS12, EVERY_GROUP)?, AlertDescription::ProtocolVersion),
+        (client(&rustls::version::TLS13, &[NamedGroup::X25519])?, AlertDescription::HandshakeFailure),
+        (client(&rustls::version::TLS13, curves)?, AlertDescription::HandshakeFailure),
+    ])
+}
+
+async fn turned_away(
+    address: SocketAddr,
+    client: Arc<rustls::ClientConfig>,
+) -> Any<Option<rustls::Error>> {
+    let tcp = TcpStream::connect(address).await?;
+    let name = ServerName::try_from("localhost")?;
+    match TlsConnector::from(client).connect(name, tcp).await {
+        Ok(_) => Ok(None),
+        Err(error) => Ok(Some(error.downcast::<rustls::Error>()?)),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_of_a_cluster_link_only_with_post_quantum_keys() -> Any<()> {
+    let server = founded().await?;
+    let address = server.node.app.config.cluster.as_ref().ok_or("no cluster")?.listen;
+    let modern = outside_client_config(&server.roots, &[])?;
+    let seen = turned_away(address, modern).await?;
+    assert!(matches!(seen, Some(rustls::Error::InvalidCertificate(_))), "{seen:?}");
+    for (old, reason) in old_clients(&server.roots)? {
+        assert_eq!(turned_away(address, old).await?, Some(rustls::Error::AlertReceived(reason)));
+    }
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_never_settles_for_an_older_connection() -> Any<()> {
+    let made = self_signed(vec!["localhost".to_string()])?;
+    let trusted = TrustedRoots::from_pem(made.certificate_pem.as_bytes())?;
+    let met = async |server: TlsVersion| -> Any<bool> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let url = format!("https://localhost:{}", listener.local_addr()?.port());
+        let acceptor = TlsAcceptor::from(Arc::new(server.server(&made)?));
+        let meeting = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            acceptor.accept(tcp).await.map(drop)
+        });
+        let client = Client::new(&url, &trusted, Transport::Http2, Identity::Nobody)?;
+        assert!(client.ask::<Value>("server.info", json!({})).await.is_err());
+        Ok(meeting.await?.is_ok())
+    };
+    assert!(met(TlsVersion::new(&rustls::version::TLS13, EVERY_GROUP)).await?);
+    assert!(!met(TlsVersion::new(&rustls::version::TLS12, EVERY_GROUP)).await?);
+    assert!(!met(TlsVersion::new(&rustls::version::TLS13, &[NamedGroup::X25519])).await?);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_post_quantum_connections_get_in() -> Any<()> {
     let server = Server::start().await?;
     let address = server.node.addresses[0];
-    let name = ServerName::try_from("localhost")?;
     let modern = outside_client_config(&server.roots, &[b"h2"])?;
-    let tcp = TcpStream::connect(address).await?;
-    assert!(TlsConnector::from(Arc::clone(&modern)).connect(name.clone(), tcp).await.is_ok());
-    let mut old = (*modern).clone();
-    let mut provider = (**old.crypto_provider()).clone();
-    provider.kx_groups.retain(|group| group.name() == rustls::NamedGroup::X25519);
-    old = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots(&server.roots)?)
-        .with_no_client_auth();
-    let tcp = TcpStream::connect(address).await?;
-    assert!(TlsConnector::from(Arc::new(old)).connect(name, tcp).await.is_err());
+    assert_eq!(turned_away(address, modern).await?, None);
+    for (old, reason) in old_clients(&server.roots)? {
+        assert_eq!(turned_away(address, old).await?, Some(rustls::Error::AlertReceived(reason)));
+    }
+    let endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into())?;
+    let dial = async |tls: Arc<rustls::ClientConfig>| {
+        let crypto = Arc::new(QuicClientConfig::try_from(tls)?);
+        let config = quinn::ClientConfig::new(crypto);
+        Any::Ok(endpoint.connect_with(config, address, "localhost")?.await.err())
+    };
+    assert!(dial(outside_client_config(&server.roots, &[b"h3"])?).await?.is_none());
+    let without = TlsVersion::new(&rustls::version::TLS13, &[NamedGroup::X25519]);
+    let refused = dial(Arc::new(without.client(&server.roots, &[b"h3"])?)).await?;
+    let Some(quinn::ConnectionError::ConnectionClosed(told)) = refused else {
+        return Err(format!("the server did not refuse: {refused:?}").into());
+    };
+    let reason = u8::from(AlertDescription::HandshakeFailure);
+    assert_eq!(told.error_code, quinn::TransportErrorCode::crypto(reason));
     assert!(Client::new("http://localhost", &server.roots, Transport::Http2, oaktree_client::Identity::Nobody).is_err());
     server.node.stop().await;
     Ok(())

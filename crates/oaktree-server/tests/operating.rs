@@ -3,15 +3,19 @@ use oaktree_server::config::Traced;
 use oaktree_server::guide::{TOPICS, contents, topic};
 use oaktree_server::{CacheConfig, Config};
 use oaktree_testing::processes::{Processes, Shape};
-use oaktree_testing::scrape::{Measures, check_commands, fenced, measures};
+use oaktree_testing::scrape::{Measures, check_commands, fenced, measures, read_plain};
+use oaktree_testing::together::{founded, join, settle};
 use oaktree_testing::{Any, Server, free_address};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+const SCRAPE: Duration = Duration::from_secs(10);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_alert_watches_something_a_server_reports() -> Any<()> {
@@ -48,6 +52,74 @@ async fn every_alert_watches_something_a_server_reports() -> Any<()> {
     assert!(found["oak_free_bytes"] > 0.0);
     assert!(found.contains_key("oak_chore_worked_time_seconds{chore=\"send webhooks\"}"));
     assert!(found["oak_certificate_end_time_seconds"] > 1.7e9);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_cut_off_from_the_others_says_so_before_a_scrape_gives_up() -> Any<()> {
+    let shape = Shape {
+        nodes: 3,
+        shards: 2,
+        ..Shape::default()
+    };
+    let servers = Processes::start(Path::new(env!("CARGO_BIN_EXE_oak-server")), &shape).await?;
+    servers.settle().await?;
+    let (alone, others) = servers.nodes.split_first().ok_or("no servers")?;
+    assert_eq!(read_plain(alone.metrics, "/health/ready").await?, "ready\n");
+    for node in others {
+        node.kill()?;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let asked = Instant::now();
+    let seen = measures(alone.metrics).await?;
+    assert!(asked.elapsed() < SCRAPE, "the numbers came after {:?}", asked.elapsed());
+    assert_eq!(seen["oak_ready"], 0.0);
+    let asked = Instant::now();
+    let refused = read_plain(alone.metrics, "/health/ready").await.err().ok_or("it says it is ready")?;
+    assert!(refused.to_string().contains("503") && asked.elapsed() < SCRAPE, "{refused}");
+    assert_eq!(read_plain(alone.metrics, "/health/live").await?, "alive\n");
+    for node in others {
+        node.start()?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while read_plain(alone.metrics, "/health/ready").await.is_err() {
+        assert!(Instant::now() < deadline, "it never became ready again");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(measures(alone.metrics).await?["oak_ready"], 1.0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_server_that_makes_backups_tells_what_they_lack() -> Any<()> {
+    let measured = async |server: Server| -> Any<Server> {
+        let (dir, mut config) = server.stop().await;
+        config.metrics_listen = Some(free_address()?);
+        Server::open_in(dir, config).await
+    };
+    let first = measured(founded().await?).await?;
+    let second = measured(join(&first).await?).await?;
+    settle(&first, 2).await?;
+    let servers = [&first, &second];
+    for server in servers {
+        server.node.app.backup_misses.store(1, Ordering::Relaxed);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (mut telling, mut leading) = (Vec::new(), Vec::new());
+        for server in servers {
+            let seen = measures(server.node.metrics_address.ok_or("no metrics")?).await?;
+            telling.push(seen.get("oak_backup_missing_objects") == Some(&1.0));
+            leading.push(server.node.app.does_shared_work());
+        }
+        if telling == leading && leading.iter().filter(|leads| **leads).count() == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "leading: {leading:?}, telling: {telling:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    second.stop().await;
+    first.stop().await;
     Ok(())
 }
 

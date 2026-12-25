@@ -83,7 +83,11 @@ impl Bucket {
             .with_timeout(Duration::from_secs(60));
         if let Some(path) = &settings.trust {
             let pem = std::fs::read(path).map_err(|e| ServerError::File(path.clone(), e))?;
-            for certificate in Certificate::from_pem_bundle(&pem).map_err(bad)? {
+            let certificates = Certificate::from_pem_bundle(&pem).map_err(bad)?;
+            if certificates.is_empty() {
+                return Err(ServerError::Config(format!("{} holds no certificate", path.display())));
+            }
+            for certificate in certificates {
                 client = client.with_root_certificate(certificate);
             }
         }

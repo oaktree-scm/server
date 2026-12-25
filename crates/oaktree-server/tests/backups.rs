@@ -169,6 +169,46 @@ async fn removing_old_backups_keeps_what_the_others_need() -> Any<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn old_backups_leave_a_bucket_without_what_the_others_need() -> Any<()> {
+    let (fake, dir) = (FakeBucket::start().await?, tempfile::tempdir()?);
+    let settings = bucketed(&fake.url, dir.path(), "backups")?;
+    let rules = backups_to(None, Some(settings.clone()));
+    let server = Server::start().await?;
+    let ana = server.person("ana").await?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
+    let one = Bench::default().change("ana", &ana.key, None, &[("a.txt", Some(b"one\n"))], "One")?;
+    ana.land("ana", "app", one).await?;
+    let (name, ..) = server.back_up(&rules).await?;
+    let note = |name: &str| format!("backups/notes/{name}.json");
+    fake.put(&note("20200101T000000Z"), fake.take(&note(&name)).ok_or("no backup")?);
+    let needed = fake.keys("backups/objects/").len();
+    let strays = |names: std::ops::Range<u32>| -> Vec<RawCasWireFrame> {
+        let stray = |n: u32| RawCasWireFrame::plain(ObjectKind::Chunk, n.to_le_bytes().to_vec());
+        names.map(stray).collect()
+    };
+    let keep = async |frames: Vec<RawCasWireFrame>| -> Any<()> {
+        let vault = open_vault(&rules).await?;
+        Ok(tokio::task::spawn_blocking(move || vault.keep(&frames)).await??)
+    };
+    keep(strays(0..150)).await?;
+    fake.age(Duration::from_secs(2 * 24 * 3600));
+    keep(strays(150..153)).await?;
+
+    let (name, pieces, _) = server.back_up(&rules).await?;
+    assert_eq!(fake.keys("backups/notes/"), [note(&name)]);
+    let left = fake.keys("backups/objects/");
+    let is_left = |frame: &RawCasWireFrame| left.iter().any(|key| key.ends_with(&frame.id.to_hex()));
+    assert!(!strays(0..150).iter().any(is_left), "what nothing needs is still there");
+    assert!(strays(150..153).iter().all(is_left), "something new was removed");
+    assert!(left.len() <= needed + pieces + 3, "{} of {needed} and {pieces}", left.len());
+    let again = server.restored(&rules, None).await?;
+    check(&again, &ana, &[("a.txt", true)], 0).await?;
+    again.stop().await;
+    server.stop().await;
+    Ok(())
+}
+
 struct StopsBeforeTheEnd(Arc<dyn Vault>);
 
 impl Vault for StopsBeforeTheEnd {
