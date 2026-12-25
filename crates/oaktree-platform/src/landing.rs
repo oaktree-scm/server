@@ -8,7 +8,7 @@ use crate::merge_queue::left_by_landing;
 use crate::objects::{add_to_pool, admit, is_vouched, vouch};
 use crate::operation::{Cx, Page, Run, emit_event, list_page};
 use crate::pipeline_spec::Trigger;
-use crate::pipelines::{Purpose, Scheduler, Start};
+use crate::pipelines::{Purpose, Scheduler, Start, lane};
 use crate::orgs::{AgentPolicy, load_team, require_org};
 use crate::repos::{Repo, branch_ref, require_repo};
 use crate::reviews::{
@@ -509,12 +509,8 @@ impl PlatformService {
                 };
                 scheduler.cancel_matching(
                     &repo,
-                    |run| {
-                        run.trigger == Trigger::Land
-                            && run.purpose == Purpose::Check
-                            && run.branch == landing.target_ref
-                            && run.state == CheckState::Waiting
-                    },
+                    &lane(Trigger::Land, &Purpose::Check, &landing.target_ref),
+                    |run| run.branch == landing.target_ref && run.state == CheckState::Waiting,
                     "a newer change replaced it",
                     now_ns,
                 )?;

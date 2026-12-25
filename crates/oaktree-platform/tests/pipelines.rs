@@ -438,6 +438,44 @@ fn core(extra: Value) -> Value {
 }
 
 #[test]
+fn newer_work_replaces_only_its_own_waiting_runs() -> TestResult {
+    let Setup { world, alice, base, .. } = setup()?;
+    let ask = |name: &str, input: Value| world.call(&alice, name, core(input));
+    let change = |name: &str| world.change(&alice, "acme", "core", Some(base), &[(name, Some("x\n"))]);
+    let states = || -> Any<Vec<String>> {
+        let all = ask("run.list", json!({}))?;
+        let mut runs = all["items"].as_array().cloned().unwrap_or_default();
+        runs.sort_by_key(|run| run["number"].as_u64());
+        let state = |run: &Value| run["state"].as_str().unwrap_or_default().to_string();
+        Ok(runs.iter().map(state).collect())
+    };
+    let open = |name: &str| -> Any<Value> {
+        let review = json!({ "title": name, "branch": "main", "changes": [change(name)?] });
+        Ok(ask("review.create", review)?["number"].clone())
+    };
+    assert_eq!(runner(&world, &alice, "one", false)?.need(&world)?.job.run, 1);
+    ask("ref.set", json!({ "name": "heads/next", "target": base }))?;
+    ask("change.land", json!({ "branch": "next", "changes": [change("next")?] }))?;
+    assert_eq!(states()?, ["running", "waiting"]);
+    let (one, two) = (open("one")?, open("two")?);
+    assert_eq!(states()?, ["running", "waiting", "waiting", "waiting"]);
+    ask("review.update", json!({ "number": one, "changes": [change("newer")?] }))?;
+    assert_eq!(states()?, ["running", "waiting", "cancelled", "waiting", "waiting"]);
+    ask("review.update", json!({ "number": two, "state": "closed" }))?;
+    assert_eq!(states()?, ["running", "waiting", "cancelled", "cancelled", "waiting"]);
+    ask("change.land", json!({ "branch": "main", "changes": [change("main")?] }))?;
+    let running = ["running", "waiting", "cancelled", "cancelled", "waiting", "waiting"];
+    assert_eq!(states()?, running, "a run that already began was stopped");
+    let last = change("last")?;
+    ask("change.land", json!({ "branch": "main", "changes": [last] }))?;
+    let replaced = ["running", "waiting", "cancelled", "cancelled", "waiting", "cancelled", "waiting"];
+    assert_eq!(states()?, replaced);
+    let open: Vec<(String, Value)> = world.service.catalog().list_domain_json("repo.open_runs", "")?;
+    assert_eq!(open.len(), 4, "{open:?}");
+    Ok(())
+}
+
+#[test]
 fn work_waits_while_a_repository_is_put_away_and_goes_on_afterwards() -> TestResult {
     let Setup { world, alice, .. } = setup()?;
     let one = runner(&world, &alice, "one", false)?;

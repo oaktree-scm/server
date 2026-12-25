@@ -5,7 +5,8 @@ use crate::landing::{LandReport, Scales, StackLanding, Via};
 use crate::merge_queue::{QueueEntry, queue_entry};
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::objects::vouch_for_stack;
-use crate::pipelines::{Purpose, ReviewVersion};
+use crate::pipeline_spec::Trigger;
+use crate::pipelines::{Purpose, ReviewVersion, lane};
 use crate::repos::{branch_ref, require_repo};
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{AgentPassport, Permissions, Subject};
@@ -469,7 +470,8 @@ impl Run for UpdateReview {
             let now = cx.now_ns;
             cx.service.scheduler(cx.tx).cancel_matching(
                 &repo,
-                |run| run.purpose == Purpose::Review { number: self.number },
+                &lane(Trigger::Review, &Purpose::Review { number: self.number }, &review.branch),
+                |_| true,
                 "the review was closed",
                 now,
             )?;

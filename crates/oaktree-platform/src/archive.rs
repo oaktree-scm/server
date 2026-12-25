@@ -3,6 +3,7 @@ use crate::directory::validate_slug;
 use crate::merge_queue::{QUEUE_ENTRIES, QUEUES};
 use crate::objects::{ADMITTED, KEPT, POOL, PROOFS, VOUCHED, require_full_view};
 use crate::operation::emit_event;
+use crate::pipelines::EVERY_LANE;
 use crate::repos::{Repo, adopt_repo, load_repo, require_repo};
 use crate::{PlatformError, PlatformService};
 use oaktree_auth::{
@@ -404,8 +405,8 @@ impl PlatformService {
             validate_slug(&repo.name)?;
             adopt_repo(tx, &repo)?;
             tx.delete(IMPORTS, id)?;
-            self.scheduler(tx)
-                .cancel_matching(&repo, |_| true, "the repository moved to this server", now_ns)?;
+            let reason = "the repository moved to this server";
+            self.scheduler(tx).cancel_matching(&repo, EVERY_LANE, |_| true, reason, now_ns)?;
             let detail = json!({ "repo": repo.name, "from": head.org, "id": repo.id });
             emit_event(tx, &permit, "repo.imported", detail.clone(), now_ns)?;
             audit_permit(tx, &permit, "repo.import", detail, now_ns)?;

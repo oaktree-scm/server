@@ -6,7 +6,7 @@ use crate::objects::{add_to_pool, admit, vouch};
 use crate::operation::{Cx, Run, emit_as, emit_event};
 use crate::orgs::require_org;
 use crate::pipeline_spec::{PROJECT_FILE, Trigger};
-use crate::pipelines::{Purpose, Scheduler, Start, load_run, repo_of_job};
+use crate::pipelines::{Purpose, Scheduler, Start, lane, load_run, repo_of_job};
 use crate::repos::{Repo, branch_ref, require_repo};
 use crate::reviews::{Review, ReviewState, load_review};
 use crate::{PlatformError, PlatformService, operation};
@@ -264,8 +264,8 @@ impl Scheduler<'_> {
         reason: &str,
         now_ns: i64,
     ) -> Result<(), PlatformError> {
-        let ours = Purpose::Queue { batch };
-        self.cancel_matching(repo, |run| run.purpose == ours, reason, now_ns)
+        let ours = lane(Trigger::Queue, &Purpose::Queue { batch }, "");
+        self.cancel_matching(repo, &ours, |_| true, reason, now_ns)
     }
 }
 

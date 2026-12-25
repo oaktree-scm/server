@@ -29,6 +29,7 @@ const JOB_STATS: &str = "repo.job_stats";
 pub const JOB_QUEUE: &str = "sys.job_queue";
 const MOST_LOG_BYTES: usize = 1024 * 1024;
 const RUNS_LOOKED_AT: usize = 200;
+pub const EVERY_LANE: &str = "";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -176,14 +177,24 @@ pub fn load_run(
         .ok_or_else(|| PlatformError::NotFound(format!("run {number}")))
 }
 
-fn save_run(tx: &mut Transaction, repo_id: &str, run: &PipelineRun) -> Result<(), PlatformError> {
-    let place = run_place(repo_id, run.number);
-    if run.state.is_final() {
-        tx.delete(OPEN_RUNS, &place)?;
-    } else {
-        tx.put(OPEN_RUNS, &place, &())?;
+pub fn lane(trigger: Trigger, purpose: &Purpose, branch: &str) -> String {
+    match (trigger, purpose) {
+        (Trigger::Land, Purpose::Check) => format!("landed/{branch}/"),
+        (_, Purpose::Review { number }) => format!("review/{number}/"),
+        (_, Purpose::Queue { batch }) => format!("queue/{batch}/"),
+        _ => "other/".to_string(),
     }
-    Ok(tx.put(RUNS, &place, run)?)
+}
+
+fn save_run(tx: &mut Transaction, repo_id: &str, run: &PipelineRun) -> Result<(), PlatformError> {
+    let lane = lane(run.trigger, &run.purpose, &run.branch);
+    let open = format!("{repo_id}/{lane}{:012}", run.number);
+    if run.state.is_final() {
+        tx.delete(OPEN_RUNS, &open)?;
+    } else {
+        tx.put(OPEN_RUNS, &open, &())?;
+    }
+    Ok(tx.put(RUNS, &run_place(repo_id, run.number), run)?)
 }
 
 pub fn load_job(
@@ -627,11 +638,12 @@ impl Scheduler<'_> {
     pub fn cancel_matching(
         &mut self,
         repo: &Repo,
+        lane: &str,
         matching: impl Fn(&PipelineRun) -> bool,
         reason: &str,
         now_ns: i64,
     ) -> Result<(), PlatformError> {
-        for run in self.open_runs(&repo.id)? {
+        for run in self.open_runs(&repo.id, lane)? {
             if matching(&run) {
                 self.cancel(repo, run.number, reason, now_ns)?;
             }
@@ -639,18 +651,20 @@ impl Scheduler<'_> {
         Ok(())
     }
 
-    fn open_runs(&mut self, repo_id: &str) -> Result<Vec<PipelineRun>, PlatformError> {
+    fn open_runs(&mut self, repo_id: &str, lane: &str) -> Result<Vec<PipelineRun>, PlatformError> {
         let open: Vec<(String, ())> =
-            self.tx.list(OPEN_RUNS, &format!("{repo_id}/"), None, usize::MAX)?;
+            self.tx.list(OPEN_RUNS, &format!("{repo_id}/{lane}"), None, usize::MAX)?;
         let mut runs = Vec::new();
         for (place, ()) in open {
-            runs.extend(self.tx.get::<PipelineRun>(RUNS, &place)?);
+            let number = place.rsplit('/').next().unwrap_or_default();
+            let run: Option<PipelineRun> = self.tx.get(RUNS, &format!("{repo_id}/{number}"))?;
+            runs.extend(run.filter(|run| !run.state.is_final()));
         }
         Ok(runs)
     }
 
     pub fn set_aside(&mut self, repo: &Repo) -> Result<(), PlatformError> {
-        for run in self.open_runs(&repo.id)? {
+        for run in self.open_runs(&repo.id, EVERY_LANE)? {
             for mut job in jobs_of(self.tx, &repo.id, run.number)? {
                 if job.state.is_final() {
                     continue;
@@ -668,7 +682,7 @@ impl Scheduler<'_> {
     }
 
     pub fn take_up(&mut self, repo: &Repo, now_ns: i64) -> Result<(), PlatformError> {
-        for mut run in self.open_runs(&repo.id)? {
+        for mut run in self.open_runs(&repo.id, EVERY_LANE)? {
             self.advance(repo, &mut run, now_ns)?;
         }
         take_up_queues(self.tx, &repo.id)?;
@@ -738,12 +752,13 @@ impl PlatformService {
             }
         };
         let mut scheduler = self.scheduler(tx);
+        let purpose = Purpose::Review {
+            number: version.number,
+        };
         scheduler.cancel_matching(
             repo,
-            |run| {
-                matches!(run.purpose, Purpose::Review { number } if number == version.number)
-                    && run.change != version.head
-            },
+            &lane(Trigger::Review, &purpose, version.branch),
+            |run| run.change != version.head,
             "a newer version replaced it",
             version.now_ns,
         )?;
@@ -754,9 +769,7 @@ impl PlatformService {
             trigger: Trigger::Review,
             branch: version.branch,
             landed: false,
-            purpose: Purpose::Review {
-                number: version.number,
-            },
+            purpose,
             trusted,
             needs_approval: !trusted && !repo.policy.run_outside_changes,
             by: version.by,
