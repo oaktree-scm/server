@@ -254,6 +254,10 @@ impl Person {
         self.client.upload_objects(org, repo, frames.map(Ok)).await?;
         let input = json!({ "org": org, "repo": repo, "branch": "main", "changes": ids });
         let landed: Value = self.ask("change.land", input).await?;
-        Ok(serde_json::from_value(landed["receipt"]["landed_changeset_id"].clone())?)
+        let id = match landed["changes"].as_array().and_then(|changes| changes.last()) {
+            Some(already) => &already["landed_id"],
+            None => &landed["receipt"]["landed_changeset_id"],
+        };
+        Ok(serde_json::from_value(id.clone())?)
     }
 }
