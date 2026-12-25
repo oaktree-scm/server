@@ -1,4 +1,5 @@
-use crate::gate::{Access, Admitted, App, Refusal, bearer, next_part, read_body, text_header};
+use crate::buffers::{Arrivals, read_body};
+use crate::gate::{Access, Admitted, App, Refusal, bearer, text_header};
 use crate::now_ns;
 use crate::streams::{Contents, send_contents};
 use axum::Json;
@@ -269,8 +270,8 @@ async fn blob(visit: Visit, parts: &Parts, digest: String) -> Result<Response, R
         })
         .await?;
     let only_head = parts.method == Method::HEAD;
-    let Admitted { seat, .. } = visit.admitted;
-    let mut response = send_contents(&visit.app, &parts.headers, contents, only_head, seat)?;
+    let mut response =
+        send_contents(&visit.app, &parts.headers, contents, only_head, visit.admitted).await?;
     set_digest(&mut response, &digest);
     Ok(response)
 }
@@ -360,7 +361,7 @@ async fn append(
     visit: &Visit,
     id: &str,
     from: Option<u64>,
-    mut body: Body,
+    body: Body,
 ) -> Result<u64, Refusal> {
     let mut at = upload_size(visit, id).await?;
     if from.is_some_and(|from| from != at) {
@@ -368,12 +369,16 @@ async fn append(
         refusal.status = StatusCode::RANGE_NOT_SATISFIABLE;
         return Err(refusal);
     }
+    let mut body = Arrivals::new(body);
+    let mut hold = visit.app.hold(&visit.admitted);
     let mut waiting = Vec::new();
     loop {
-        let part = next_part(&mut body).await?;
+        let part = body.next().await?;
         let over = part.is_none();
-        waiting.extend_from_slice(&part.unwrap_or_default());
-        if waiting.len() >= STORE_AT_ONCE || (over && !waiting.is_empty()) {
+        let part = part.unwrap_or_default();
+        waiting.extend_from_slice(&part);
+        let is_full = waiting.len() >= STORE_AT_ONCE || !hold.try_more(part.len());
+        if is_full || (over && !waiting.is_empty()) {
             let (caller, name) = visit.caller();
             let (id, bytes) = (id.to_string(), std::mem::take(&mut waiting));
             at = visit
@@ -382,6 +387,7 @@ async fn append(
                     service.append_image_upload(&caller, name.as_ref(), &id, at, &bytes, now_ns())
                 })
                 .await?;
+            hold.set(0);
         }
         if over {
             return Ok(at);
@@ -418,7 +424,8 @@ async fn put_manifest(
     reference: String,
     body: Body,
 ) -> Result<Response, Refusal> {
-    let raw = read_body(body, LARGEST_MANIFEST).await?;
+    let hold = visit.app.hold(&visit.admitted);
+    let (raw, _hold) = read_body(hold, body, LARGEST_MANIFEST).await?;
     let kind = text_header(&parts.headers, "content-type").map(str::to_string);
     let (caller, name) = visit.caller();
     let manifest = visit

@@ -1,4 +1,5 @@
 use crate::ServerError;
+use crate::buffers::usual_limit;
 use oaktree_auth::GcraConfig;
 use oaktree_platform::Settings;
 use oaktree_platform::egress::EgressRules;
@@ -181,6 +182,7 @@ pub struct Limits {
     pub requests_per_caller: usize,
     pub watches_per_caller: usize,
     pub json_bytes: usize,
+    pub buffer_bytes: usize,
     pub archive_bytes: u64,
     pub requests_per_second: u64,
     pub burst: u64,
@@ -204,6 +206,7 @@ impl Default for Limits {
             requests_per_caller: 128,
             watches_per_caller: 64,
             json_bytes: 32 << 20,
+            buffer_bytes: usual_limit(),
             archive_bytes: 256 << 30,
             requests_per_second: rates.requests_per_second,
             burst: rates.burst_capacity,

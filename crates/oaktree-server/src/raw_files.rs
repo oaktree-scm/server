@@ -37,7 +37,8 @@ pub async fn repo_file(
     request: Request,
 ) -> Result<Response, Refusal> {
     let (parts, _) = request.into_parts();
-    let Admitted { caller, seat } = app.admit(&parts, Access::AnyoneMayRead).await?;
+    let admitted = app.admit(&parts, Access::AnyoneMayRead).await?;
+    let caller = admitted.caller.clone();
     let contents = app
         .work(move |service| {
             let name = RepoName {
@@ -59,7 +60,7 @@ pub async fn repo_file(
             })
         })
         .await?;
-    send_contents(&app, &parts.headers, contents, parts.method == Method::HEAD, seat)
+    send_contents(&app, &parts.headers, contents, parts.method == Method::HEAD, admitted).await
 }
 
 pub async fn release_file(
@@ -68,7 +69,8 @@ pub async fn release_file(
     request: Request,
 ) -> Result<Response, Refusal> {
     let (parts, _) = request.into_parts();
-    let Admitted { caller, seat } = app.admit(&parts, Access::AnyoneMayRead).await?;
+    let admitted = app.admit(&parts, Access::AnyoneMayRead).await?;
+    let caller = admitted.caller.clone();
     let contents = app
         .work(move |service| {
             let name = RepoName {
@@ -89,7 +91,7 @@ pub async fn release_file(
             })
         })
         .await?;
-    send_contents(&app, &parts.headers, contents, parts.method == Method::HEAD, seat)
+    send_contents(&app, &parts.headers, contents, parts.method == Method::HEAD, admitted).await
 }
 
 struct Outgoing {

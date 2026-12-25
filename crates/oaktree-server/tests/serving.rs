@@ -1,9 +1,16 @@
 use http::Method;
 use oaktree_client::{Call, Client, ClientError, Identity, Options, Transport};
+use oaktree_crypto::ObjectId;
 use oaktree_protocol::{FetchRequest, WantedObject};
 use oaktree_testing::{Any, Bench, Server};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy};
+use tokio::net::{TcpListener, TcpStream};
 
 fn status<T>(result: Result<T, ClientError>) -> Option<u16> {
     result.err().and_then(|error| error.status())
@@ -54,6 +61,68 @@ async fn travel(transport: Transport) -> Any<()> {
     call = Call::get("/v1/repos/ana/app/raw/big.bin");
     call.headers.push(("if-none-match", etag));
     assert_eq!(status(guest.send(call).await), Some(304));
+    server.node.stop().await;
+    Ok(())
+}
+
+async fn breaking_line(listener: TcpListener, to: SocketAddr, lines: Arc<AtomicUsize>) -> Any<()> {
+    loop {
+        let (near, _) = listener.accept().await?;
+        lines.fetch_add(1, Ordering::Relaxed);
+        let (from_server, mut to_server) = TcpStream::connect(to).await?.into_split();
+        let (mut from_client, mut to_client) = near.into_split();
+        tokio::spawn(async move { copy(&mut from_client, &mut to_server).await });
+        tokio::spawn(async move {
+            copy(&mut from_server.take(1_000_000), &mut to_client).await?;
+            to_client.shutdown().await
+        });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_arrives_is_kept_in_few_parts_and_not_asked_for_again_when_the_line_breaks() -> Any<()> {
+    let mut server = Server::start().await?;
+    let ana = server.person("ana").await?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
+    let big: Vec<u8> = (0..20_000_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let small: Vec<(String, Vec<u8>)> =
+        (0..1000).map(|n| (format!("f{n}"), format!("line {n}\n").into_bytes())).collect();
+    let mut files: Vec<(&str, Option<&[u8]>)> =
+        small.iter().map(|(path, content)| (path.as_str(), Some(content.as_slice()))).collect();
+    files.push(("big.bin", Some(&big)));
+    let made = Bench::default().change("ana", &ana.key, None, &files, "Add files")?;
+    let ids: BTreeSet<ObjectId> = made.frames.iter().map(|frame| frame.id).collect();
+    let landed = ana.land("ana", "app", made).await?;
+    let fetch = async |client: &Client| {
+        let request = FetchRequest {
+            change: Some(landed),
+            objects: ids.iter().map(|id| WantedObject { id: *id, path: None }).collect(),
+            with_contents: false,
+            held: Vec::new(),
+        };
+        let (mut calls, mut got) = (0, Vec::new());
+        let ended = client.fetch_objects("ana", "app", &request, |frames| {
+            calls += 1;
+            got.extend(frames.iter().map(|frame| frame.id));
+            Ok(())
+        });
+        let ended = ended.await;
+        got.sort_unstable();
+        (ended, calls, got)
+    };
+    let (ended, calls, got) = fetch(&ana.client).await;
+    ended?;
+    assert!(got.iter().eq(&ids));
+    assert!(calls <= 4, "{calls} calls for {} objects", got.len());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    server.url = format!("https://{}", listener.local_addr()?);
+    let lines = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(breaking_line(listener, server.node.addresses[0], Arc::clone(&lines)));
+    let far = server.client("ana", &ana.key, Transport::Http2)?;
+    let (ended, _, got) = fetch(&far).await;
+    ended?;
+    assert!(got.iter().eq(&ids), "{} objects came for {}", got.len(), ids.len());
+    assert!(lines.load(Ordering::Relaxed) > 1, "the line never broke");
     server.node.stop().await;
     Ok(())
 }

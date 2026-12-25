@@ -1,4 +1,4 @@
-use crate::gate::{App, Refusal, text_header};
+use crate::gate::{Admitted, App, Refusal, text_header};
 use axum::body::Body;
 use axum::response::Response;
 use bytes::Bytes;
@@ -13,8 +13,9 @@ use tokio::sync::mpsc::{Sender, channel};
 use tokio::time::timeout;
 
 const LONGEST_STALL: Duration = Duration::from_secs(60);
-const WAITING_PARTS: usize = 4;
-const READ_AT_ONCE: u64 = 4 << 20;
+const WAITING_PARTS: usize = 1;
+pub const HELD_PARTS: usize = WAITING_PARTS + 2;
+pub const SEND_AT_ONCE: u64 = 4 << 20;
 
 pub struct Flow(Sender<io::Result<Bytes>>);
 
@@ -91,12 +92,12 @@ pub struct Contents {
     pub file_name: Option<String>,
 }
 
-pub fn send_contents<G: Send + 'static>(
+pub async fn send_contents(
     app: &Arc<App>,
     headers: &HeaderMap,
     contents: Contents,
     only_head: bool,
-    guard: G,
+    admitted: Admitted,
 ) -> Result<Response, Refusal> {
     let etag = format!("\"{}\"", contents.etag);
     let mut response = Response::builder()
@@ -134,10 +135,12 @@ pub fn send_contents<G: Send + 'static>(
     if only_head || span.from == span.to {
         return response.body(Body::empty()).map_err(failed);
     }
+    let mut hold = app.hold(&admitted);
+    hold.more((span.to - span.from).min(SEND_AT_ONCE * HELD_PARTS as u64) as usize).await?;
     let (flow, body) = flow();
     let app = Arc::clone(app);
     tokio::spawn(async move {
-        let _guard = guard;
+        let _held = (admitted, hold);
         send_parts(&app, contents.parts, span, &flow).await;
     });
     response.body(body).map_err(failed)
@@ -158,7 +161,7 @@ async fn send_parts(app: &App, parts: Vec<(ObjectId, u64)>, span: Span, flow: &F
             wanted.push((id, skip, stop));
         }
         let over = parts.peek().is_none() || at >= span.to;
-        if waiting >= READ_AT_ONCE || (over && !wanted.is_empty()) {
+        if waiting >= SEND_AT_ONCE || (over && !wanted.is_empty()) {
             let batch = std::mem::take(&mut wanted);
             waiting = 0;
             let read = app.work(move |service| {

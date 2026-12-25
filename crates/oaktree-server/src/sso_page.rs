@@ -1,4 +1,5 @@
-use crate::gate::{App, Refusal, read_body};
+use crate::buffers::read_body;
+use crate::gate::{App, Refusal};
 use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use http::{StatusCode, header};
@@ -110,7 +111,8 @@ pub async fn confirm(State(app): State<Arc<App>>, request: Request) -> Response 
     let (parts, body) = request.into_parts();
     let done = async {
         let (peer, _seat) = app.visitor(&parts)?;
-        let form = read_body(body, 4096).await?;
+        let hold = app.buffers.hold(format!("visitor:{peer}"));
+        let (form, _hold) = read_body(hold, body, 4096).await?;
         let confirm = form_urlencoded::parse(&form)
             .find(|(name, _)| name == "confirm")
             .map(|(_, value)| value.into_owned())

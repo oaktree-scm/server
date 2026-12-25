@@ -4,6 +4,7 @@ pub mod api;
 pub mod backing;
 pub mod backup;
 pub mod bucket;
+pub mod buffers;
 pub mod cache;
 pub mod config;
 pub mod egress;

@@ -5,9 +5,9 @@ use oaktree_crypto::ObjectId;
 use oaktree_platform::ErrorKind;
 use oaktree_platform::operation::Options;
 use oaktree_storage::ObjectKind;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use support::office::Office;
+use support::office::{Office, at};
 use support::{Any, TestResult, kind_of};
 
 #[test]
@@ -115,7 +115,7 @@ fn only_a_person_can_vouch_for_a_change() -> TestResult {
 #[test]
 fn a_release_keeps_its_name_and_its_change() -> TestResult {
     let office = Office::open("write")?;
-    let create = |tag: &str, more: serde_json::Value| {
+    let create = |tag: &str, more: Value| {
         let mut input = json!({ "tag": tag });
         if let (Some(input), Some(more)) = (input.as_object_mut(), more.as_object()) {
             input.extend(more.clone());
@@ -160,5 +160,160 @@ fn rules_that_would_shut_everyone_out_or_mean_nothing_are_refused() -> TestResul
     let nobody = office.ask("repo.set_path_rules", json!({ "rules": [{ "path": "src", "readers": [] }] }));
     assert_eq!(kind_of(nobody), Some(ErrorKind::Invalid));
     assert_eq!(office.ask("repo.get", json!({}))?, before);
+    Ok(())
+}
+
+#[test]
+fn an_agent_deploys_and_goes_back_only_where_agents_may() -> TestResult {
+    let office = Office::open("write")?;
+    let world = &office.world;
+    let made = world.call(&office.ana, "token.create", json!({ "agent": { "name": "helper" } }))?;
+    let agent = world.caller(made["token"].as_str().unwrap_or_default())?;
+    let as_agent = |name: &str, input| world.call_as(&agent, name, at(input));
+    let goals = json!({ "max_error_rate": 0.01, "max_p99_ms": 200.0, "min_samples": 100 });
+    for (name, agents, goals) in [("live", false, json!(null)), ("trial", true, goals)] {
+        let rules = json!({ "allow_agents": agents, "goals": goals });
+        office.ask("environment.set", json!({ "name": name, "rules": rules }))?;
+    }
+    let next = office.change(office.base, &[("b.txt", Some("two\n"))])?;
+    office.land(&office.ana, next)?;
+    let start = |place: &str, change: ObjectId| json!({ "environment": place, "revision": change });
+    let done = |number: &Value| office.ask("deployment.report", json!({ "number": number, "percent": 100 }));
+
+    assert_eq!(kind_of(as_agent("deployment.start", start("live", office.base))), Some(ErrorKind::Forbidden));
+    let mut numbers = Vec::new();
+    for change in [office.base, next] {
+        let number = office.ask("deployment.start", start("live", change))?["number"].clone();
+        assert_eq!(done(&number)?["state"], "live");
+        numbers.push(number);
+    }
+    let back = json!({ "number": numbers[0] });
+    assert_eq!(kind_of(as_agent("deployment.roll_back", back.clone())), Some(ErrorKind::Forbidden));
+    let seen = |number: &Value, samples: u64, rate: f64| {
+        let sent = json!({ "number": number, "samples": samples, "error_rate": rate, "p99_ms": 1.0 });
+        office.ask("deployment.report_metrics", sent)
+    };
+    assert_eq!(kind_of(seen(&numbers[1], 5, 0.0)), Some(ErrorKind::Conflict), "it has no goals");
+    office.ask("deployment.roll_back", back)?;
+
+    let number = as_agent("deployment.start", start("trial", office.base))?["number"].clone();
+    for (samples, rate) in [(0, 0.0), (5, 1.5), (5, -0.1)] {
+        assert_eq!(kind_of(seen(&number, samples, rate)), Some(ErrorKind::Invalid));
+    }
+    done(&number)?;
+    assert_eq!(seen(&number, 500, 0.0)?["state"], "live");
+    let newer = as_agent("deployment.start", start("trial", next))?["number"].clone();
+    done(&newer)?;
+    assert_eq!(kind_of(seen(&number, 500, 0.9)), Some(ErrorKind::Conflict), "it is over");
+    let returned = as_agent("deployment.roll_back", json!({ "number": number }))?["number"].clone();
+    assert_eq!(done(&returned)?["change"], json!(office.base));
+    Ok(())
+}
+
+#[test]
+fn a_review_is_changed_by_its_author_or_an_administrator_until_it_lands() -> TestResult {
+    let office = Office::open("write")?;
+    let world = &office.world;
+    let made = office.change(office.base, &[("b.txt", Some("two\n"))])?;
+    let review = json!({ "title": "Add b", "branch": "main", "changes": [made] });
+    let number = office.ask("review.create", review)?["number"].clone();
+    let rename = at(json!({ "number": number, "title": "Mine now" }));
+    let refused = world.call(&office.ben, "review.update", rename);
+    assert_eq!(kind_of(refused), Some(ErrorKind::Forbidden));
+    assert_eq!(office.ask("review.get", json!({ "number": number }))?["review"]["title"], "Add b");
+    office.ask("review.update", json!({ "number": number, "title": "Add b.txt" }))?;
+    office.ask("review.land", json!({ "number": number }))?;
+    let late = office.ask("review.update", json!({ "number": number, "title": "Late" }));
+    assert_eq!(kind_of(late), Some(ErrorKind::Conflict));
+    Ok(())
+}
+
+#[test]
+fn an_experiment_needs_goals_that_can_be_judged() -> TestResult {
+    let office = Office::open("write")?;
+    let goal = |name: &str| json!({ "name": name, "better": "lower" });
+    let start = |goals: Value, gain: f64| {
+        let budget = json!({ "smallest_gain": gain });
+        office.ask("experiment.start", json!({ "title": "Faster", "branch": "main", "goals": goals, "budget": budget }))
+    };
+    for goals in [json!([]), json!([goal("")]), json!([goal("ms"), goal("ms")])] {
+        assert_eq!(kind_of(start(goals, 0.0)), Some(ErrorKind::Invalid));
+    }
+    assert_eq!(kind_of(start(json!([goal("ms")]), -0.5)), Some(ErrorKind::Invalid));
+    start(json!([goal("ms")]), 0.5)?;
+    Ok(())
+}
+
+#[test]
+fn reading_says_when_it_cannot_answer_whole() -> TestResult {
+    let office = Office::open("write")?;
+    let mixed = json!({ "revision": "main", "path": "a.txt", "follow": true, "after": office.base });
+    assert_eq!(kind_of(office.ask("change.log", mixed)), Some(ErrorKind::Invalid));
+    let large = "0123456789abcdef\n".repeat(1_000_000);
+    let made = office.change(office.base, &[("large.txt", Some(&large))])?;
+    office.land(&office.ana, made)?;
+    let refused = office.read("main", "large.txt");
+    assert!(format!("{refused:?}").contains("17000000 bytes"), "{refused:?}");
+    assert_eq!(office.read("main", "a.txt")?, "one\n");
+    Ok(())
+}
+
+#[test]
+fn a_protected_name_moves_only_when_an_administrator_insists() -> TestResult {
+    let office = Office::open("write")?;
+    let next = office.change(office.base, &[("b.txt", Some("two\n"))])?;
+    office.land(&office.ana, next)?;
+    let again = office.ask("change.merge", json!({ "from": office.base, "into": "main", "land": true }))?;
+    assert!(again.to_string().contains("nothing"), "{again}");
+    let back = |force: bool| at(json!({ "name": "heads/main", "target": office.base, "force": force }));
+    for force in [false, true] {
+        let refused = office.world.call(&office.ben, "ref.set", back(force));
+        assert_eq!(kind_of(refused), Some(ErrorKind::Forbidden));
+    }
+    assert_eq!(kind_of(office.world.call(&office.ana, "ref.set", back(false))), Some(ErrorKind::Forbidden));
+    assert_eq!(office.read("main", "b.txt")?, "two\n");
+    let blind = office.world.call(&office.ana, "ref.set", back(true));
+    assert_eq!(kind_of(blind), Some(ErrorKind::Conflict), "it has to say what it replaces");
+    let mut knowing = back(true);
+    knowing["expected"] = json!(next);
+    office.world.call(&office.ana, "ref.set", knowing)?;
+    assert_eq!(kind_of(office.read("main", "b.txt")), Some(ErrorKind::NotFound));
+    Ok(())
+}
+
+#[test]
+fn a_secret_is_sent_only_where_and_by_whom_it_may_be() -> TestResult {
+    let office = Office::open("write")?;
+    let world = &office.world;
+    for name in ["", "1ST", "OAK_KEY", "a-b", "a b", "ключ"] {
+        let refused = office.ask("secret.set", json!({ "name": name, "value": "v" }));
+        assert_eq!(kind_of(refused), Some(ErrorKind::Invalid), "{name:?}");
+    }
+    let secret = json!({ "name": "KEY", "value": "hush", "hosts": ["api.example.com"], "branches": ["main"] });
+    office.ask("secret.set", secret)?;
+    let made = world.call(&office.ana, "token.create", json!({ "agent": { "name": "helper" } }))?;
+    let agent = world.caller(made["token"].as_str().unwrap_or_default())?;
+    let call = |host: &str| at(json!({ "name": "KEY", "url": format!("https://{host}/v1") }));
+    let refused = world.call(&office.ana, "secret.call", call("api.example.com.evil.net"));
+    assert_eq!(kind_of(refused), Some(ErrorKind::Forbidden));
+    let refused = world.call_as(&agent, "secret.call", call("api.example.com"));
+    assert_eq!(kind_of(refused), Some(ErrorKind::Forbidden), "it is only for one branch");
+    let trial = Options { dry_run: true, ..Options::default() };
+    let tried = world.call_with(&office.ana.caller, "secret.call", call("API.example.com"), &trial)?;
+    assert_eq!((&tried["status"], &tried["body"]), (&json!(0), &json!("")), "nothing was sent");
+    Ok(())
+}
+
+#[test]
+fn a_fleet_is_started_only_by_its_team() -> TestResult {
+    let office = Office::open("write")?;
+    let world = &office.world;
+    world.call(&office.ana, "team.set", json!({ "org": "acme", "slug": "core", "members": ["ana"] }))?;
+    let fleet = json!({ "org": "acme", "slug": "bots", "team": "core", "repos": ["app"] });
+    world.call(&office.ana, "fleet.set", fleet)?;
+    let ask = json!({ "org": "acme", "slug": "bots", "agent": { "name": "lead" } });
+    let refused = world.call(&office.ben, "fleet.token", ask.clone());
+    assert_eq!(kind_of(refused), Some(ErrorKind::Forbidden));
+    world.call(&office.ana, "fleet.token", ask)?;
     Ok(())
 }

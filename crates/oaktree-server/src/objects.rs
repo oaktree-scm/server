@@ -1,7 +1,8 @@
 use crate::api::json_body;
-use crate::gate::{Access, App, Refusal, next_part};
+use crate::buffers::Arrivals;
+use crate::gate::{Access, App, Refusal};
 use crate::now_ns;
-use crate::streams::{Flow, flow};
+use crate::streams::{Flow, HELD_PARTS, SEND_AT_ONCE, flow};
 use axum::Json;
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
@@ -21,7 +22,6 @@ use std::sync::Arc;
 
 const STORE_AT_ONCE: usize = 16 << 20;
 const FRAMES_AT_ONCE: usize = 4096;
-const SEND_AT_ONCE: u64 = 4 << 20;
 
 type RepoPath = Path<(String, String)>;
 
@@ -30,7 +30,7 @@ pub async fn upload(
     Path((org, repo)): RepoPath,
     request: Request,
 ) -> Result<Response, Refusal> {
-    let (parts, mut body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     let admitted = app.admit(&parts, Access::SignedIn).await?;
     let store = |frames: Vec<RawCasWireFrame>| {
         let (caller, org, repo) = (admitted.caller.clone(), org.clone(), repo.clone());
@@ -50,18 +50,30 @@ pub async fn upload(
         })
     };
     store(Vec::new()).await?;
+    let mut body = Arrivals::new(body);
+    let mut hold = app.hold(&admitted);
     let mut reader = PackReader::default();
     let mut waiting = Vec::new();
     let mut size = 0;
     let (mut received, mut added) = (0, 0);
-    while let Some(part) = next_part(&mut body).await? {
+    while let Some(part) = body.next().await? {
+        if !hold.try_more(part.len()) {
+            added += store(std::mem::take(&mut waiting)).await?;
+            size = 0;
+            hold.set(reader.waiting());
+            hold.more(part.len()).await?;
+        }
         let frames = reader.push(&part).map_err(|e| Refusal::invalid(e.to_string()))?;
+        if !reader.take_held().is_empty() {
+            return Err(Refusal::invalid("an upload has to contain its objects"));
+        }
         received += frames.len();
         size += frames.iter().map(|frame| frame.payload.len()).sum::<usize>();
         waiting.extend(frames);
         if size >= STORE_AT_ONCE || waiting.len() >= FRAMES_AT_ONCE {
             added += store(std::mem::take(&mut waiting)).await?;
             size = 0;
+            hold.set(reader.waiting());
         }
     }
     reader.finish().map_err(|e| Refusal::invalid(e.to_string()))?;
@@ -76,7 +88,7 @@ pub async fn missing(
 ) -> Result<Response, Refusal> {
     let (parts, body) = request.into_parts();
     let admitted = app.admit(&parts, Access::SignedIn).await?;
-    let bytes = json_body(&app, &parts.headers, body).await?;
+    let (bytes, _hold) = json_body(&app, app.hold(&admitted), &parts.headers, body).await?;
     let ids: Vec<ObjectId> =
         serde_json::from_slice(&bytes).map_err(|e| Refusal::invalid(e.to_string()))?;
     if ids.len() > LARGEST_FETCH {
@@ -158,7 +170,7 @@ pub async fn fetch(
 ) -> Result<Response, Refusal> {
     let (parts, body) = request.into_parts();
     let admitted = app.admit(&parts, Access::AnyoneMayRead).await?;
-    let bytes = json_body(&app, &parts.headers, body).await?;
+    let (bytes, mut hold) = json_body(&app, app.hold(&admitted), &parts.headers, body).await?;
     let mut request: FetchRequest =
         serde_json::from_slice(&bytes).map_err(|e| Refusal::invalid(e.to_string()))?;
     let wanted = Arc::new(Wanted {
@@ -172,9 +184,11 @@ pub async fn fetch(
     let fetched = app.work(move |service| fetch_some(service, &first, 0)).await?;
     let mut pack = begin_pack();
     let count = add_fetched(&mut pack, &fetched)?;
+    let is_all = fetched.handled >= wanted.request.objects.len();
+    hold.more(if is_all { pack.len() } else { SEND_AT_ONCE as usize * HELD_PARTS }).await?;
     let (flow, body) = flow();
     tokio::spawn(async move {
-        let _admitted = admitted;
+        let _held = (admitted, hold);
         if let Err(refusal) = send_rest(&app, &wanted, pack, count, fetched.handled, &flow).await {
             flow.fail(refusal.failure.message).await;
         }

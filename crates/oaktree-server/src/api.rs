@@ -1,4 +1,5 @@
-use crate::gate::{Access, App, Refusal, options, read_body, text_header};
+use crate::buffers::{Hold, read_body};
+use crate::gate::{Access, App, Refusal, options, text_header};
 use crate::now_ns;
 use axum::Json;
 use axum::Router;
@@ -48,12 +49,17 @@ fn is_json(headers: &HeaderMap) -> bool {
     })
 }
 
-pub async fn json_body(app: &App, headers: &HeaderMap, body: axum::body::Body) -> Result<Vec<u8>, Refusal> {
-    let bytes = read_body(body, app.config.limits.json_bytes).await?;
+pub async fn json_body(
+    app: &App,
+    hold: Hold,
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Result<(Vec<u8>, Hold), Refusal> {
+    let (bytes, hold) = read_body(hold, body, app.config.limits.json_bytes).await?;
     if !bytes.is_empty() && !is_json(headers) {
         return Err(Refusal::invalid("send the body as application/json"));
     }
-    Ok(bytes)
+    Ok((bytes, hold))
 }
 
 async fn operate(
@@ -87,8 +93,13 @@ async fn operate(
     } else {
         Err(app.visitor(&parts)?)
     };
+    let mut hold = match &admitted {
+        Ok(admitted) => app.hold(admitted),
+        Err((peer, _)) => app.buffers.hold(format!("visitor:{peer}")),
+    };
     if !spec.reads() {
-        let bytes = json_body(&app, &parts.headers, body).await?;
+        let bytes;
+        (bytes, hold) = json_body(&app, hold, &parts.headers, body).await?;
         let sent: Map<String, Value> = if bytes.is_empty() {
             Map::new()
         } else {
@@ -103,6 +114,7 @@ async fn operate(
     }
     let value = app
         .work(move |service| {
+            let _hold = hold;
             let requester = match &admitted {
                 Ok(admitted) => Requester::SignedIn(&admitted.caller),
                 Err((peer, _)) => Requester::Anyone(peer),

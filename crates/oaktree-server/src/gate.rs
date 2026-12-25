@@ -1,3 +1,4 @@
+use crate::buffers::{Buffers, Hold};
 use crate::metrics::Metrics;
 use crate::tls::Certificates;
 use crate::traces::Traces;
@@ -54,6 +55,7 @@ pub struct App {
     pub transfers: Semaphore,
     pub requests: Arc<Semaphore>,
     pub callers: Arc<Seats<String>>,
+    pub buffers: Arc<Buffers>,
     pub watchers: Arc<Seats<String>>,
     pub draining: watch::Receiver<bool>,
     pub alt_svc: Option<HeaderValue>,
@@ -87,6 +89,7 @@ impl App {
             transfers: Semaphore::new(EXPORTS_AT_ONCE),
             requests: Arc::new(Semaphore::new(limits.requests)),
             callers: Seats::new(limits.requests_per_caller),
+            buffers: Buffers::new(limits.buffer_bytes),
             watchers: Seats::new(limits.watches_per_caller),
             metrics: Metrics::default(),
             certificates,
@@ -170,7 +173,7 @@ impl Refusal {
         )
     }
 
-    fn wait(kind: ErrorKind, message: &str, retry_after_ms: u64) -> Self {
+    pub fn wait(kind: ErrorKind, message: &str, retry_after_ms: u64) -> Self {
         let mut refusal = Self::new(kind, message);
         refusal.failure.retry_after_ms = Some(retry_after_ms);
         refusal
@@ -299,6 +302,10 @@ impl App {
         Ok(Admitted { caller, seat })
     }
 
+    pub fn hold(&self, admitted: &Admitted) -> Hold {
+        self.buffers.hold(admitted.caller.token.claims.subject.key())
+    }
+
     pub fn visitor(&self, parts: &Parts) -> Result<(String, Seat<String>), Refusal> {
         let peer = self.peer(parts);
         let seat = self.callers.take(format!("visitor:{peer}")).ok_or_else(too_many)?;
@@ -325,22 +332,6 @@ pub async fn next_part(body: &mut Body) -> Result<Option<Bytes>, Refusal> {
             }
         }
     }
-}
-
-pub async fn read_body(mut body: Body, limit: usize) -> Result<Vec<u8>, Refusal> {
-    let too_large =
-        || Refusal::new(ErrorKind::TooLarge, format!("the request is over {limit} bytes"));
-    if body.size_hint().lower() > limit as u64 {
-        return Err(too_large());
-    }
-    let mut all = Vec::new();
-    while let Some(part) = next_part(&mut body).await? {
-        if all.len() + part.len() > limit {
-            return Err(too_large());
-        }
-        all.extend_from_slice(&part);
-    }
-    Ok(all)
 }
 
 pub struct Held<G> {

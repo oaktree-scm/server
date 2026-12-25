@@ -1,8 +1,9 @@
+use crate::buffers::{Buffers, read_body};
 use crate::config::{Limits, Tls};
-use crate::gate::{Peer, Refusal, bearer, read_body, text_header};
+use crate::gate::{Peer, Refusal, bearer, text_header};
 use crate::listen::{self, Doors, Greeting};
-use crate::seats::Seats;
-use crate::streams::{Flow, flow};
+use crate::seats::{Seats, neighborhood};
+use crate::streams::{Flow, HELD_PARTS, flow};
 use crate::health::{METRICS_TYPE, certificate_measure, free_measure, live};
 use crate::metrics::{Metrics, count, counter, gauge};
 use crate::tls::{CertificateFiles, Certificates};
@@ -108,6 +109,7 @@ struct Cache {
     upstream: Client,
     shelves: Shelves,
     requests: Arc<Semaphore>,
+    buffers: Arc<Buffers>,
     most_requests: usize,
     metrics: Metrics,
     served: AtomicU64,
@@ -318,7 +320,10 @@ async fn fetch(
         .try_acquire_owned()
         .map_err(|_| Refusal::new(ErrorKind::Unavailable, "this cache is busy"))?;
     let (parts, body) = request.into_parts();
-    let bytes = read_body(body, REQUEST_BYTES).await?;
+    let peer = parts.extensions.get::<Peer>().map(|peer| neighborhood(peer.0.ip()));
+    let hold = cache.buffers.hold(peer.unwrap_or_default());
+    let (bytes, mut hold) = read_body(hold, body, REQUEST_BYTES).await?;
+    hold.more(SEND_AT_ONCE * HELD_PARTS).await?;
     let mut wanted: FetchRequest =
         serde_json::from_slice(&bytes).map_err(|e| Refusal::invalid(e.to_string()))?;
     if wanted.objects.len() > LARGEST_FETCH {
@@ -352,7 +357,7 @@ async fn fetch(
     let answer = cache.upstream.send_as_is(&call).await.map_err(passed_on)?;
     let (flow, body) = flow();
     tokio::spawn(async move {
-        let _turn = turn;
+        let _held = (turn, hold);
         let promise = Promise {
             pinned,
             with_contents,
@@ -401,12 +406,22 @@ async fn pass_on(
         count: 0,
     };
     let mut allowed = Vec::new();
-    while let Some(part) = answer.next().await.map_err(bad)? {
-        let frames = Arc::new(reader.push(&part).map_err(|e| Refusal::internal(&e.to_string()))?);
-        allowed.extend(reader.take_held());
-        if frames.is_empty() {
+    let (mut waiting, mut size, mut is_over) = (Vec::new(), 0, false);
+    while !is_over {
+        match answer.next().await.map_err(bad)? {
+            Some(part) => {
+                let frames = reader.push(&part).map_err(|e| Refusal::internal(&e.to_string()))?;
+                allowed.extend(reader.take_held());
+                size += frames.iter().map(|frame| frame.payload.len()).sum::<usize>();
+                waiting.extend(frames);
+            }
+            None => is_over = true,
+        }
+        if waiting.is_empty() || (size < SEND_AT_ONCE && !is_over) {
             continue;
         }
+        size = 0;
+        let frames = Arc::new(std::mem::take(&mut waiting));
         let (shelves, kept) = (Arc::clone(cache), Arc::clone(&frames));
         on_disk(move || shelves.shelves.keep(&kept)).await?;
         cache.fetched.fetch_add(frames.len() as u64, Ordering::Relaxed);
@@ -454,6 +469,8 @@ async fn metrics(State(cache): State<Arc<Cache>>) -> Response {
     let mut all = vec![
         gauge("oak_requests_in_flight", "Requests being answered", count(in_flight)),
         gauge("oak_requests_limit", "Most requests answered at once", count(cache.most_requests)),
+        gauge("oak_buffered_bytes", "Memory held by large requests", count(cache.buffers.total())),
+        gauge("oak_buffered_limit", "Most memory large requests may hold", count(cache.buffers.limit())),
         gauge("oak_cache_bytes", "Bytes this cache holds", count(bytes)),
         counter("oak_cache_served_total", "Objects served from this cache", read(&cache.served)),
         counter(
@@ -522,6 +539,7 @@ impl CacheNode {
             upstream,
             shelves,
             requests: Arc::new(Semaphore::new(limits.requests)),
+            buffers: Buffers::new(limits.buffer_bytes),
             most_requests: limits.requests,
             metrics: Metrics::default(),
             served: AtomicU64::new(0),

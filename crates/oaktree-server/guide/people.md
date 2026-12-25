@@ -23,6 +23,7 @@ sign_ups_per_address_per_day = 100
 ```
 
 - The number of repositories is checked when one is created, not when one is transferred or imported.
+- `buffer_bytes` is the most memory that large requests may hold together, and one account gets an eighth of it. It is an eighth of the memory of the machine or container unless you set it. When it is used up, large requests wait up to ten seconds and are then asked to come back.
 - `requests_per_second` counts for each account on each server.
 - `sign_ups_per_address_per_day` matters when `open_sign_up` is on. Invitations do not count. Behind a proxy, set `trusted_proxies`, or everyone shares one count.
 - `upload_bytes_per_day` is shared between servers every second, so a burst through several of them can go over by what arrives in that second.

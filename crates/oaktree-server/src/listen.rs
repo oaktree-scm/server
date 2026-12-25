@@ -1,3 +1,4 @@
+use crate::buffers::STREAM_WINDOW;
 use crate::ServerError;
 use crate::acme::Challenges;
 use crate::gate::{Peer, holding};
@@ -32,7 +33,6 @@ const TIME_FOR_HEADERS: Duration = Duration::from_secs(20);
 const PING_EVERY: Duration = Duration::from_secs(20);
 const PING_ANSWER: Duration = Duration::from_secs(20);
 const STREAMS: u32 = 256;
-const WINDOW: u32 = 4 << 20;
 const LARGEST_HEADERS: u32 = 128 * 1024;
 
 #[derive(Clone)]
@@ -234,8 +234,8 @@ where
         .http2()
         .timer(TokioTimer::new())
         .max_concurrent_streams(STREAMS)
-        .initial_stream_window_size(WINDOW)
-        .initial_connection_window_size(WINDOW * 4)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(STREAM_WINDOW * 4)
         .max_header_list_size(LARGEST_HEADERS)
         .keep_alive_interval(PING_EVERY)
         .keep_alive_timeout(PING_ANSWER);

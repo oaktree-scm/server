@@ -50,6 +50,8 @@ fn of_this_server(app: &App) -> Vec<Measure> {
     let mut all = vec![
         gauge("oak_requests_in_flight", "Requests being answered", count(in_flight)),
         gauge("oak_requests_limit", "Most requests answered at once", count(limit)),
+        gauge("oak_buffered_bytes", "Memory held by large requests", count(app.buffers.total())),
+        gauge("oak_buffered_limit", "Most memory large requests may hold", count(app.buffers.limit())),
         gauge("oak_watchers", "Open watch streams", count(app.watchers.total())),
         gauge("oak_revision", "Latest committed revision", count(app.service.catalog().revision())),
         gauge("oak_objects", "Objects stored on this server", count(cas.object_count())),
