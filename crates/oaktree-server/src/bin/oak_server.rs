@@ -10,8 +10,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use tokio::runtime::Builder;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
+
+const MOST_THREADS: usize = 2048;
 
 #[derive(Parser)]
 #[command(name = "oak-server", version, about = "Serves Oak repositories")]
@@ -364,9 +367,19 @@ fn explain(topic: Option<&str>) -> Result<bool, ServerError> {
     Ok(true)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let done = match Cli::parse().command {
+fn main() -> ExitCode {
+    let runtime = match Builder::new_multi_thread().enable_all().max_blocking_threads(MOST_THREADS).build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("oak-server: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(start(Cli::parse().command))
+}
+
+async fn start(command: Command) -> ExitCode {
+    let done = match command {
         Command::Run(overrides) => run(overrides).await.map(|()| true),
         Command::Check(overrides) => check(overrides).await,
         Command::MoveToBucket(settings) => move_contents(settings).await,
