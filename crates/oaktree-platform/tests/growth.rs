@@ -244,6 +244,8 @@ fn everyday_work_costs_the_same_however_much_there_already_is() -> TestResult {
         work.deployments()?;
         work.agents()?;
         work.organizations()?;
+        let world = &office.world;
+        oaktree_auth::sweep_expired(world.service.catalog(), world.now())?;
     }
     let read = read.into_inner();
     let most = |rounds: &[ByKind], kind: &str| {
