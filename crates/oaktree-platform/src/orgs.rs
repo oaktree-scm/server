@@ -201,7 +201,7 @@ pub struct Fleet {
 }
 
 pub fn load_org(tx: &mut Transaction, id: &str) -> Result<Option<Org>, PlatformError> {
-    Ok(tx.get(ORGS, id)?)
+    Ok(tx.get_known(ORGS, id)?)
 }
 
 pub fn save_org(tx: &mut Transaction, org: &Org) -> Result<(), PlatformError> {
@@ -217,7 +217,7 @@ pub fn load_member(
     org_id: &str,
     account: &str,
 ) -> Result<Option<Member>, PlatformError> {
-    Ok(tx.get(MEMBERS, &format!("{org_id}/{account}"))?)
+    Ok(tx.get_known(MEMBERS, &format!("{org_id}/{account}"))?)
 }
 
 pub fn enroll_member(

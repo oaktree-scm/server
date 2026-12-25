@@ -193,7 +193,7 @@ impl Repo {
 }
 
 pub fn load_repo(tx: &mut Transaction, id: &str) -> Result<Option<Repo>, PlatformError> {
-    Ok(tx.get(REPOS, id)?)
+    Ok(tx.get_known(REPOS, id)?)
 }
 
 pub fn require_repo(tx: &mut Transaction, id: &str) -> Result<Repo, PlatformError> {
