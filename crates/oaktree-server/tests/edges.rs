@@ -623,3 +623,19 @@ async fn a_layer_is_shared_only_by_those_who_can_read_it() -> Any<()> {
     server.node.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_calls_that_must_wait_at_the_same_time_all_get_through() -> Any<()> {
+    let server = Server::start_with(|config| {
+        config.limits.requests_per_second = 100;
+        config.limits.burst = 30;
+    })
+    .await?;
+    let ana = server.person("ana").await?;
+    let calls = (0..60).map(|_| ana.ask("org.get", json!({ "org": "ana" })));
+    for answer in futures_util::future::join_all(calls).await {
+        answer?;
+    }
+    server.stop().await;
+    Ok(())
+}
