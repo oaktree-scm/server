@@ -1,4 +1,4 @@
-use crate::PlatformError;
+use crate::{PlatformError, PlatformService};
 use crate::browse::diff_trees;
 use crate::checks::CheckState;
 use crate::operation::{Cx, Run};
@@ -148,7 +148,7 @@ impl Changed {
     }
 }
 
-impl Run for ExplainRun {
+impl Run<PlatformService> for ExplainRun {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<Explanation>, PlatformError> {
         let repo_id = cx.target().id.clone();
         let run = load_run(cx.tx, &repo_id, self.number)?;

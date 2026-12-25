@@ -609,7 +609,7 @@ impl PlatformService {
     }
 }
 
-impl Run for QueueReview {
+impl Run<PlatformService> for QueueReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<QueueEntry, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let review = load_review(cx.tx, &repo.id, self.number)?;
@@ -662,7 +662,7 @@ impl Run for QueueReview {
     }
 }
 
-impl Run for UnqueueReview {
+impl Run<PlatformService> for UnqueueReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<QueueEntry, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let review = load_review(cx.tx, &repo.id, self.number)?;
@@ -680,7 +680,7 @@ impl Run for UnqueueReview {
     }
 }
 
-impl Run for ShowQueue {
+impl Run<PlatformService> for ShowQueue {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<QueueReport, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let branch = branch_ref(self.branch.as_ref().unwrap_or(&repo.default_branch))?;

@@ -125,7 +125,7 @@ impl PlatformService {
     }
 }
 
-impl Run for GetProvenance {
+impl Run<PlatformService> for GetProvenance {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<SignedStatement, PlatformError> {
         let missing = || PlatformError::NotFound(format!("a trusted build of {}", self.blob));
         let repo = cx.permit.target();

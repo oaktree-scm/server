@@ -2,7 +2,7 @@ use crate::{PlatformError, PlatformService};
 use crate::breakages::{LandingRecord, record_landing};
 use crate::checks::{CheckState, require_passed};
 use crate::comment_only::only_comments_changed;
-use crate::directory::grant_on_repo;
+use crate::directory::grant_on;
 use crate::issues::close_referenced;
 use crate::leases::{Places, blocking_lease};
 use crate::merge_queue::left_by_landing;
@@ -11,7 +11,7 @@ use crate::operation::{Cx, Page, Run, emit_event, list_page};
 use crate::orgs::{AgentPolicy, load_team, require_org};
 use crate::pipeline_spec::Trigger;
 use crate::pipelines::{Purpose, Scheduler, Start, lane};
-use crate::repos::{Repo, branch_ref, landing_policy, require_repo};
+use crate::repos::{Repo, as_resource, branch_ref, landing_policy, require_repo};
 use crate::reviews::{
     Review, Verdict, VerdictKind, close_covered, load_review, mark_landed, open_comments,
     open_review_of, verdicts,
@@ -239,7 +239,7 @@ impl Scales {
         {
             return Ok(Some("that account was stopped".to_string()));
         }
-        let grant = grant_on_repo(tx, &who, &self.repo)?;
+        let grant = grant_on(tx, &who, &as_resource(&self.repo))?;
         Ok((!grant.permissions.contains(Permissions::APPROVE))
             .then(|| "they may no longer approve here".to_string()))
     }
@@ -906,7 +906,7 @@ impl Rules<'_> {
     }
 }
 
-impl Run for LandChanges {
+impl Run<PlatformService> for LandChanges {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<LandReport, PlatformError> {
         let repo_id = cx.target().id.clone();
         let target_ref = branch_ref(&self.branch)?;
@@ -928,7 +928,7 @@ impl Run for LandChanges {
     }
 }
 
-impl Run for ListContributions {
+impl Run<PlatformService> for ListContributions {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Contribution>, PlatformError> {
         let prefix = format!("{}/{}/", cx.target().id, self.actor);
         list_page(

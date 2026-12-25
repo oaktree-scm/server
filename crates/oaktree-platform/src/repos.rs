@@ -2,7 +2,8 @@ use crate::{PlatformError, PlatformService};
 use crate::archive::REPO_SPACES;
 use crate::breakages::allow_repairs;
 use crate::directory::{
-    claim_repo_name, find_org, forward_repo_name, load_repo_grant, release_repo_name, validate_slug,
+    Resource, Resources, claim_repo_name, find_org, forward_repo_name, permissions_on,
+    release_repo_name, validate_slug,
 };
 use crate::objects::share_pool;
 use crate::operation::{Cx, Page, Run, list_page};
@@ -12,6 +13,7 @@ use oaktree_auth::{
     active_account, random_id,
 };
 use oaktree_core::{validate_clean_text, validate_ref_name};
+use oaktree_iam::IamError;
 use oaktree_merge::LandingPolicy;
 use oaktree_storage::{RefCasRequest, Transaction};
 use serde_json::json;
@@ -172,7 +174,7 @@ fn found_repo(tx: &mut Transaction, new: Founding<'_>) -> Result<Repo, PlatformE
     Ok(repo)
 }
 
-impl Run for CreateRepo {
+impl Run<PlatformService> for CreateRepo {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         let org_id = cx.target().id.clone();
         cx.service.check_room_for_repo(&require_org(cx.tx, &org_id)?)?;
@@ -196,7 +198,7 @@ impl Run for CreateRepo {
     }
 }
 
-impl Run for ListRepos {
+impl Run<PlatformService> for ListRepos {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Repo>, PlatformError> {
         let org = find_org(cx.tx, OrgName(&self.org))?;
         let prefix = format!("{}/", org.id);
@@ -220,7 +222,7 @@ impl Run for ListRepos {
                 if repo.deleted_at_ns.is_some() != self.deleted {
                     continue;
                 }
-                let grant = load_repo_grant(cx.tx, &token, &repo)?;
+                let grant = permissions_on(cx.tx, &token, &as_resource(&repo))?;
                 if !grant.contains(Permissions::READ_ORG) {
                     repo.collaborators.clear();
                 }
@@ -239,7 +241,7 @@ impl Run for ListRepos {
     }
 }
 
-impl Run for GetRepo {
+impl Run<PlatformService> for GetRepo {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
@@ -250,7 +252,7 @@ impl Run for GetRepo {
     }
 }
 
-impl Run for UpdateRepo {
+impl Run<PlatformService> for UpdateRepo {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
@@ -291,7 +293,7 @@ impl Run for UpdateRepo {
     }
 }
 
-impl Run for SetPolicy {
+impl Run<PlatformService> for SetPolicy {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
@@ -304,7 +306,7 @@ impl Run for SetPolicy {
     }
 }
 
-impl Run for SetPathRules {
+impl Run<PlatformService> for SetPathRules {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
@@ -333,7 +335,7 @@ pub fn add_collaborator(
     save_repo(tx, &repo)
 }
 
-impl Run for SetCollaborator {
+impl Run<PlatformService> for SetCollaborator {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
@@ -360,7 +362,7 @@ impl Run for SetCollaborator {
     }
 }
 
-impl Run for TransferRepo {
+impl Run<PlatformService> for TransferRepo {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         cx.permit_for::<AdminOrg, OrgRef>(OrgName(&self.org))?;
         let to = cx.permit_for::<AdminOrg, OrgRef>(OrgName(&self.to_org))?;
@@ -392,7 +394,7 @@ impl Run for TransferRepo {
     }
 }
 
-impl Run for DeleteRepo {
+impl Run<PlatformService> for DeleteRepo {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         if !cx.permit.is_person() {
             return Err(PlatformError::Blocked(
@@ -411,7 +413,7 @@ impl Run for DeleteRepo {
     }
 }
 
-impl Run for RestoreRepo {
+impl Run<PlatformService> for RestoreRepo {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         let org_id = cx.target().id.clone();
         let mut repo = load_repo(cx.tx, &self.repo_id)?
@@ -438,7 +440,7 @@ impl Run for RestoreRepo {
     }
 }
 
-impl Run for ForkRepo {
+impl Run<PlatformService> for ForkRepo {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         let from = cx.permit_for::<ReadRepo, RepoRef>(RepoName {
             org: &self.from_org,
@@ -502,7 +504,7 @@ impl Run for ForkRepo {
     }
 }
 
-impl Run for SearchRepos {
+impl Run<PlatformService> for SearchRepos {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Repo>, PlatformError> {
         list_page(cx.tx, REPOS, "", self.after.as_deref(), self.limit, |repo: &Repo| {
             repo.visibility == Visibility::Public
@@ -515,5 +517,34 @@ impl Run for SearchRepos {
                 repo
             })
         })
+    }
+}
+
+pub fn as_resource(repo: &Repo) -> Resource<'_> {
+    Resource {
+        id: &repo.id,
+        name: &repo.name,
+        org_id: &repo.org_id,
+        visibility: repo.visibility,
+        archived: repo.archived,
+        collaborators: &repo.collaborators,
+        path_rules: &repo.path_rules,
+    }
+}
+
+pub struct Repositories;
+
+impl Resources for Repositories {
+    fn with(
+        &self,
+        tx: &mut Transaction,
+        id: &str,
+        look: &mut dyn FnMut(&mut Transaction, &Resource<'_>) -> Result<(), IamError>,
+    ) -> Result<bool, IamError> {
+        let held: Option<Repo> = tx.get_known(REPOS, id)?;
+        match held.filter(|repo| repo.deleted_at_ns.is_none()) {
+            Some(repo) => look(tx, &as_resource(&repo)).map(|()| true),
+            None => Ok(false),
+        }
     }
 }

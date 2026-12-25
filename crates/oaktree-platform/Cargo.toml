@@ -16,6 +16,7 @@ oaktree-api = { path = "../oaktree-api" }
 oaktree-core = { path = "../oaktree-core" }
 oaktree-crypto = { path = "../oaktree-crypto" }
 oaktree-derive = { path = "../oaktree-derive" }
+oaktree-iam = { path = "../oaktree-iam" }
 oaktree-merge = { path = "../oaktree-merge" }
 oaktree-storage = { path = "../oaktree-storage" }
 schemars = { workspace = true }

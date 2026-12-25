@@ -279,7 +279,7 @@ fn mutations(
     Ok(wanted)
 }
 
-impl Run for CommitFiles {
+impl Run<PlatformService> for CommitFiles {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<EditReport, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let base = find_base(cx, &repo, self.branch.as_ref())?;
@@ -342,7 +342,7 @@ where
     }
 }
 
-impl Run for RevertChange {
+impl Run<PlatformService> for RevertChange {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<EditReport, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let base = find_base(cx, &repo, self.branch.as_ref())?;
@@ -374,7 +374,7 @@ impl Run for RevertChange {
     }
 }
 
-impl Run for PickChange {
+impl Run<PlatformService> for PickChange {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<EditReport, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let base = find_base(cx, &repo, Some(&self.branch))?;
@@ -404,7 +404,7 @@ impl Run for PickChange {
     }
 }
 
-impl Run for MergeChange {
+impl Run<PlatformService> for MergeChange {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<EditReport, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let base = find_base(cx, &repo, Some(&self.into))?;
@@ -445,7 +445,7 @@ impl Run for MergeChange {
     }
 }
 
-impl Run for RebaseChanges {
+impl Run<PlatformService> for RebaseChanges {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<EditReport, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let base = find_base(cx, &repo, self.onto.as_ref())?;

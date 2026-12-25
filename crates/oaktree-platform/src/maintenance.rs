@@ -1,6 +1,6 @@
-use crate::secrets::rewrap_secrets;
 use crate::{PlatformError, PlatformService};
 use oaktree_auth::{seal_audit_logs, sweep_expired};
+use oaktree_iam::vault::rewrap_secrets;
 use std::time::Duration;
 
 const PAGE: usize = 200;
@@ -85,7 +85,9 @@ pub const CHORES: [Chore; 20] = [
         Ok(seal_audit_logs(service.catalog(), service.keys(), now_ns)?)
     }),
     once("remove expired previews", Pace::EveryMinute, PlatformService::remove_expired_previews),
-    once("forget old sign-ins", Pace::EveryMinute, PlatformService::forget_old_sign_ins),
+    once("forget old sign-ins", Pace::EveryMinute, |service, now_ns| {
+        Ok(service.iam().forget_old_sign_ins(now_ns)?)
+    }),
     once("forget expired proofs", Pace::EveryMinute, |service, now_ns| {
         Ok(sweep_expired(service.catalog(), now_ns)?)
     }),

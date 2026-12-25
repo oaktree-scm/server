@@ -676,7 +676,7 @@ impl PlatformService {
     }
 }
 
-impl Run for ShowPipelines {
+impl Run<PlatformService> for ShowPipelines {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ProjectFile, PlatformError> {
         cx.permit.check_readable(&RepoPath::new(PROJECT_FILE)?)?;
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
@@ -687,7 +687,7 @@ impl Run for ShowPipelines {
     }
 }
 
-impl Run for StartRun {
+impl Run<PlatformService> for StartRun {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<PipelineRun>, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let revision = self.revision.as_ref().unwrap_or(&repo.default_branch);
@@ -744,7 +744,7 @@ impl Run for StartRun {
     }
 }
 
-impl Run for ListRuns {
+impl Run<PlatformService> for ListRuns {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<PipelineRun>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         list_page(
@@ -762,7 +762,7 @@ impl Run for ListRuns {
     }
 }
 
-impl Run for GetRun {
+impl Run<PlatformService> for GetRun {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<RunDetail, PlatformError> {
         let repo = cx.target().clone();
         let mut details = jobs_of(cx.tx, &repo.id, self.number)?;
@@ -774,7 +774,7 @@ impl Run for GetRun {
     }
 }
 
-impl Run for CancelRun {
+impl Run<PlatformService> for CancelRun {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<PipelineRun, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let reason = format!("{} stopped it", cx.actor());
@@ -782,7 +782,7 @@ impl Run for CancelRun {
     }
 }
 
-impl Run for RetryRun {
+impl Run<PlatformService> for RetryRun {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<PipelineRun, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let mut run = load_run(cx.tx, &repo.id, self.number)?;
@@ -811,7 +811,7 @@ impl Run for RetryRun {
     }
 }
 
-impl Run for ApproveRun {
+impl Run<PlatformService> for ApproveRun {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<PipelineRun, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let mut run = load_run(cx.tx, &repo.id, self.number)?;
@@ -821,7 +821,7 @@ impl Run for ApproveRun {
     }
 }
 
-impl Run for ReadJobLog {
+impl Run<PlatformService> for ReadJobLog {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<LogText, PlatformError> {
         let repo_id = cx.target().id.clone();
         let mut job = load_job(cx.tx, &repo_id, self.number, &self.job)?;
@@ -854,7 +854,7 @@ impl Run for ReadJobLog {
     }
 }
 
-impl Run for ListJobStats {
+impl Run<PlatformService> for ListJobStats {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<BTreeMap<String, JobStats>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         let after = self.after.as_ref().map(|key| format!("{prefix}{key}"));

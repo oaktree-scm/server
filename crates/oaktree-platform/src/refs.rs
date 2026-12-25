@@ -1,4 +1,4 @@
-use crate::PlatformError;
+use crate::{PlatformError, PlatformService};
 use crate::landing::require_signed_line;
 use crate::objects::{admitted_with_prefix, require_admitted};
 use crate::operation::{Cx, Operation, Page, Run};
@@ -104,7 +104,7 @@ pub fn resolve(
     Err(PlatformError::NotFound(format!("branch, tag or change '{revision}'")))
 }
 
-impl Run for ListRefs {
+impl Run<PlatformService> for ListRefs {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<RefInfo>, PlatformError> {
         let id = cx.target().id.clone();
         let repo = require_repo(cx.tx, &id)?;
@@ -124,7 +124,7 @@ impl Run for ListRefs {
     }
 }
 
-impl Run for ResolveRevision {
+impl Run<PlatformService> for ResolveRevision {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ObjectId, PlatformError> {
         let id = cx.target().id.clone();
         resolve(cx.tx, &id, &self.revision)
@@ -151,7 +151,7 @@ where
     Ok(false)
 }
 
-impl Run for SetRef {
+impl Run<PlatformService> for SetRef {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Option<RefInfo>, PlatformError> {
         let is_tag = self.name.starts_with(TAGS);
         if !is_tag && !self.name.starts_with(BRANCHES) {
@@ -226,7 +226,7 @@ impl Run for SetRef {
     }
 }
 
-impl Run for RefHistory {
+impl Run<PlatformService> for RefHistory {
     fn run(
         &self,
         cx: &mut Cx<'_, Self>,

@@ -1,6 +1,3 @@
-pub mod accounts;
-pub mod admin;
-pub mod apps;
 pub mod archive;
 pub mod backlog;
 pub mod breakages;
@@ -10,13 +7,10 @@ pub mod checks;
 pub mod closing;
 pub mod comment_only;
 pub mod deployments;
-pub mod directory;
 pub mod edits;
-pub mod egress;
 pub mod experiments;
 pub mod explain;
 pub mod fair_queue;
-pub mod federation;
 pub mod following;
 pub mod history;
 pub mod images;
@@ -30,7 +24,6 @@ pub mod merge_queue;
 pub mod metrics;
 pub mod objects;
 pub mod operation;
-pub mod orgs;
 pub mod pipeline_spec;
 pub mod pipelines;
 pub mod proposals;
@@ -43,19 +36,20 @@ pub mod repos;
 pub mod reviews;
 pub mod runners;
 pub mod secrets;
-pub mod sso;
 pub mod daily_counts;
 pub mod webhooks;
 
-use egress::{Egress, NoEgress};
+use egress::Egress;
 use oaktree_api::ApiError;
-use oaktree_auth::{AuthEngine, AuthError, GcraConfig, open_key_ring, refresh_key_ring};
+use oaktree_auth::{AuthEngine, AuthError, GcraConfig};
 use oaktree_crypto::{KeyRing, RootKey};
 use oaktree_derive::{DerivationEngine, DeriveError};
+use oaktree_iam::{Iam, IamError, IamSettings, auth_kind, storage_kind};
 use oaktree_merge::{LandingCoordinator, LandingPolicy, MergeError};
 use oaktree_storage::{MvccCatalog, SegmentCas, StorageError};
 use std::sync::Arc;
 pub use oaktree_api::{ErrorKind, redact};
+pub use oaktree_iam::{accounts, admin, apps, directory, egress, federation, orgs, sso};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
@@ -83,50 +77,6 @@ pub enum PlatformError {
     Blocked(String),
     #[error("{0}")]
     Unavailable(String),
-}
-
-fn storage_kind(error: &StorageError) -> ErrorKind {
-    match error {
-        StorageError::NotFound(_) => ErrorKind::NotFound,
-        StorageError::IntegrityMismatch { .. } => ErrorKind::Invalid,
-        StorageError::SizeLimitExceeded { .. } | StorageError::CommitTooLarge { .. } => {
-            ErrorKind::TooLarge
-        }
-        StorageError::InsufficientStorage { .. } => ErrorKind::OutOfSpace,
-        StorageError::Conflict(_)
-        | StorageError::CasMismatch { .. }
-        | StorageError::WormImmutableRef(_) => ErrorKind::Conflict,
-        StorageError::StoreBusy(_)
-        | StorageError::StoreUnavailable(_)
-        | StorageError::Unavailable(_) => ErrorKind::Unavailable,
-        StorageError::Core(_) => ErrorKind::Invalid,
-        _ => ErrorKind::Internal,
-    }
-}
-
-fn auth_kind(error: &AuthError) -> ErrorKind {
-    match error {
-        AuthError::Storage(inner) => storage_kind(inner),
-        AuthError::Crypto(_) | AuthError::Json(_) | AuthError::AuditTampered { .. } => {
-            ErrorKind::Internal
-        }
-        AuthError::Api(inner) => inner.kind(),
-        AuthError::Core(_) | AuthError::InvalidAttenuation(_) => ErrorKind::Invalid,
-        AuthError::MissingToken
-        | AuthError::MalformedToken
-        | AuthError::TokenExpired
-        | AuthError::TokenRevoked
-        | AuthError::DpopInvalid(_)
-        | AuthError::OidcInvalid(_)
-        | AuthError::InvalidPrincipal(_) => ErrorKind::Unauthenticated,
-        AuthError::NotVisible(_) => ErrorKind::NotFound,
-        AuthError::RateLimited { .. } | AuthError::Quarantined => ErrorKind::RateLimited,
-        AuthError::SecretLeakBlocked(_)
-        | AuthError::PermissionDenied { .. }
-        | AuthError::PathScopeViolation(_)
-        | AuthError::ImpersonationBlocked(_)
-        | AuthError::Refused(_) => ErrorKind::Forbidden,
-    }
 }
 
 fn derive_kind(error: &DeriveError) -> ErrorKind {
@@ -174,6 +124,23 @@ impl PlatformError {
     }
 }
 
+impl From<IamError> for PlatformError {
+    fn from(error: IamError) -> Self {
+        match error {
+            IamError::Auth(inner) => Self::Auth(inner),
+            IamError::Storage(inner) => Self::Storage(inner),
+            IamError::Core(inner) => Self::Core(inner),
+            IamError::Crypto(inner) => Self::Crypto(inner),
+            IamError::Json(inner) => Self::Json(inner),
+            IamError::NotFound(what) => Self::NotFound(what),
+            IamError::Conflict(why) => Self::Conflict(why),
+            IamError::Validation(why) => Self::Validation(why),
+            IamError::Blocked(why) => Self::Blocked(why),
+            IamError::Unavailable(why) => Self::Unavailable(why),
+        }
+    }
+}
+
 impl From<ApiError> for PlatformError {
     fn from(error: ApiError) -> Self {
         match error {
@@ -200,6 +167,18 @@ pub struct Settings {
     pub bytes_per_repo: u64,
 }
 
+impl Settings {
+    fn iam(&self) -> IamSettings {
+        IamSettings {
+            open_sign_up: self.open_sign_up,
+            sign_ups_per_address_per_day: self.sign_ups_per_address_per_day,
+            public_url: self.public_url.clone(),
+            rates: self.rates,
+            egress: self.egress,
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -219,42 +198,40 @@ impl Default for Settings {
 pub struct PlatformService {
     engine: Arc<DerivationEngine>,
     landing: LandingCoordinator,
-    auth: Arc<AuthEngine>,
-    keys: Arc<KeyRing>,
-    root: Arc<RootKey>,
+    iam: Iam,
     settings: Settings,
-    egress: Arc<dyn Egress>,
     landings: Arc<readiness::Landings>,
     upload_counts: Arc<daily_counts::UploadCounts>,
     sending: webhooks::Sending,
 }
 
 impl PlatformService {
+    pub fn iam(&self) -> &Iam {
+        &self.iam
+    }
+
     pub fn new(
         engine: Arc<DerivationEngine>,
         root: Arc<RootKey>,
         settings: Settings,
         now_ns: i64,
     ) -> Result<Self, PlatformError> {
-        let keys = Arc::new(open_key_ring(engine.catalog(), &root, now_ns)?);
-        let auth = AuthEngine::new(
+        let iam = Iam::new(
             Arc::clone(engine.catalog()),
-            Arc::clone(&keys),
-            Arc::new(directory::CatalogDirectory),
-            settings.rates,
-        );
+            root,
+            settings.iam(),
+            Arc::new(repos::Repositories),
+            now_ns,
+        )?;
         Ok(Self {
             landing: LandingCoordinator::new(
                 Arc::clone(&engine),
-                Arc::clone(&keys),
+                Arc::clone(iam.keys()),
                 LandingPolicy::default(),
             ),
             engine,
-            auth: Arc::new(auth),
-            keys,
-            root,
+            iam,
             settings,
-            egress: Arc::new(NoEgress),
             landings: Arc::default(),
             upload_counts: Arc::default(),
             sending: webhooks::Sending::default(),
@@ -262,11 +239,11 @@ impl PlatformService {
     }
 
     pub fn with_egress(self, egress: Arc<dyn Egress>) -> Self {
-        Self { egress, ..self }
+        Self { iam: self.iam.with_egress(egress), ..self }
     }
 
     pub fn egress(&self) -> &dyn Egress {
-        self.egress.as_ref()
+        self.iam.egress()
     }
 
     pub fn cas(&self) -> &Arc<SegmentCas> {
@@ -298,19 +275,19 @@ impl PlatformService {
     }
 
     pub fn auth(&self) -> &Arc<AuthEngine> {
-        &self.auth
+        self.iam.auth()
     }
 
     pub fn keys(&self) -> &Arc<KeyRing> {
-        &self.keys
+        self.iam.keys()
     }
 
     pub fn root_key(&self) -> &RootKey {
-        &self.root
+        self.iam.root_key()
     }
 
     pub fn refresh_keys(&self) -> Result<bool, PlatformError> {
-        Ok(refresh_key_ring(self.catalog(), &self.root, &self.keys)?)
+        Ok(self.iam.refresh_keys()?)
     }
 
     pub fn settings(&self) -> &Settings {

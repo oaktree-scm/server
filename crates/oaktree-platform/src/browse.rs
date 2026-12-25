@@ -100,7 +100,7 @@ fn hide_paths<A: Action>(permit: &Permit<A, RepoRef>, mut change: Changeset) -> 
     change
 }
 
-impl Run for GetChange {
+impl Run<PlatformService> for GetChange {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ChangeDetail, PlatformError> {
         let repo_id = cx.target().id.clone();
         let id = resolve(cx.tx, &repo_id, &self.revision)?;
@@ -112,7 +112,7 @@ impl Run for GetChange {
     }
 }
 
-impl Run for DiffRevisions {
+impl Run<PlatformService> for DiffRevisions {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<FileDiff>, PlatformError> {
         let repo_id = cx.target().id.clone();
         let to = resolve(cx.tx, &repo_id, &self.to)?;
@@ -124,7 +124,7 @@ impl Run for DiffRevisions {
     }
 }
 
-impl Run for ListTree {
+impl Run<PlatformService> for ListTree {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<TreeItem>, PlatformError> {
         let repo_id = cx.target().id.clone();
         let change = resolve(cx.tx, &repo_id, &self.revision)?;
@@ -182,7 +182,7 @@ impl PlatformService {
     }
 }
 
-impl Run for ReadFile {
+impl Run<PlatformService> for ReadFile {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<FileContent, PlatformError> {
         let file = cx.service.locate_file(cx.tx, cx.permit, &self.revision, &self.path)?;
         if file.size > LARGEST_INLINE_READ {
@@ -206,7 +206,7 @@ impl Run for ReadFile {
     }
 }
 
-impl Run for ShowLog {
+impl Run<PlatformService> for ShowLog {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<LogEntry>, PlatformError> {
         let repo_id = cx.target().id.clone();
         let tip = resolve(cx.tx, &repo_id, &self.revision)?;
@@ -270,7 +270,7 @@ impl Run for ShowLog {
     }
 }
 
-impl Run for BlameFile {
+impl Run<PlatformService> for BlameFile {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<BlameArtifact, PlatformError> {
         cx.permit.check_readable(&self.path)?;
         let repo_id = cx.target().id.clone();
@@ -281,7 +281,7 @@ impl Run for BlameFile {
 
 const PATTERN_SIGNS: [char; 9] = ['*', '?', '[', ']', '{', '}', '!', ',', '\\'];
 
-impl Run for FindFiles {
+impl Run<PlatformService> for FindFiles {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<FoundFile>, PlatformError> {
         let repo_id = cx.target().id.clone();
         let change = resolve(cx.tx, &repo_id, &self.revision)?;
@@ -324,7 +324,7 @@ impl Run for FindFiles {
     }
 }
 
-impl Run for SearchCode {
+impl Run<PlatformService> for SearchCode {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<CodeSearchHit>, PlatformError> {
         let repo_id = cx.target().id.clone();
         let change = resolve(cx.tx, &repo_id, &self.revision)?;

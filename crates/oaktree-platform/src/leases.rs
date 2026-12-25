@@ -1,4 +1,4 @@
-use crate::PlatformError;
+use crate::{PlatformError, PlatformService};
 use crate::operation::{Cx, Page, Run, list_page};
 use oaktree_auth::{Permissions, Ttl, random_id};
 use oaktree_core::{RepoPath, validate_clean_text};
@@ -51,7 +51,7 @@ pub fn blocking_lease(
     })
 }
 
-impl Run for TakeLease {
+impl Run<PlatformService> for TakeLease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Lease, PlatformError> {
         if self.paths.is_empty() {
             return Err(PlatformError::Validation("name at least one path".to_string()));
@@ -119,7 +119,7 @@ fn held_lease(
         .ok_or_else(|| PlatformError::NotFound("that lease".to_string()))
 }
 
-impl Run for RenewLease {
+impl Run<PlatformService> for RenewLease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Lease, PlatformError> {
         let key = format!("{}/{}", cx.target().id, self.id);
         let mut lease = held_lease(cx.tx, &key, cx.now_ns)?;
@@ -132,7 +132,7 @@ impl Run for RenewLease {
     }
 }
 
-impl Run for ReleaseLease {
+impl Run<PlatformService> for ReleaseLease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Lease, PlatformError> {
         let key = format!("{}/{}", cx.target().id, self.id);
         let lease = held_lease(cx.tx, &key, cx.now_ns)?;
@@ -146,7 +146,7 @@ impl Run for ReleaseLease {
     }
 }
 
-impl Run for ListLeases {
+impl Run<PlatformService> for ListLeases {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Lease>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         let now = cx.now_ns;

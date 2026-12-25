@@ -4,40 +4,23 @@ use crate::operation::{Cx, Page, Run, list_page};
 use crate::pipeline_spec::{check_patterns, matches_any};
 use crate::redact::Redactor;
 use crate::repos::Repo;
-use oaktree_crypto::{
-    CryptoError, HybridKemPublicKey, KeyRing, SealedEnvelope, aead_open_dek, aead_seal_dek,
-    fill_random,
-};
+use oaktree_crypto::{HybridKemPublicKey, KeyRing};
+use oaktree_iam::vault::{SECRETS, StoredSecret};
 use oaktree_storage::Transaction;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use zeroize::Zeroizing;
 pub use oaktree_api::secrets::*;
 
-const SECRETS: &str = "repo.secrets";
 const LARGEST_SECRET: usize = 64 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredSecret {
-    info: SecretInfo,
-    wrapped_key: SealedEnvelope,
-    nonce: [u8; 12],
-    #[serde(with = "oaktree_crypto::encoding")]
-    sealed: Vec<u8>,
-}
 
 pub struct SecretUse<'a> {
     pub repo: &'a Repo,
     pub trusted: bool,
     pub on_branch: Option<&'a str>,
     pub environment: Option<&'a str>,
-}
-
-fn context(owner: &str, name: &str, what: &str) -> Vec<u8> {
-    format!("oaktree.secret.v3:{what}:{owner}:{name}").into_bytes()
 }
 
 fn check_name(name: &str) -> Result<(), PlatformError> {
@@ -56,79 +39,32 @@ fn check_name(name: &str) -> Result<(), PlatformError> {
     }
 }
 
-fn seal(
-    keys: &KeyRing,
-    owner: &str,
-    info: SecretInfo,
-    value: &[u8],
-) -> Result<StoredSecret, PlatformError> {
-    let mut key = Zeroizing::new([0u8; 32]);
-    fill_random(&mut *key)?;
-    let (nonce, sealed) = aead_seal_dek(&key, &context(owner, &info.name, "value"), value)?;
-    let wrapped_key = keys
-        .current()
-        .vault
-        .public_key()
-        .seal(&context(owner, &info.name, "key"), key.as_slice())?;
-    Ok(StoredSecret {
-        info,
-        wrapped_key,
-        nonce,
-        sealed,
-    })
-}
-
-impl StoredSecret {
-    fn unwrap_key(
-        &self,
-        keys: &KeyRing,
-        owner: &str,
-    ) -> Result<Zeroizing<[u8; 32]>, PlatformError> {
-        let set = keys
-            .vault_by_id(&self.wrapped_key.recipient_key_id)
-            .ok_or(CryptoError::KeyIdMismatch)?;
-        let aad = context(owner, &self.info.name, "key");
-        let raw = Zeroizing::new(set.vault.open(&aad, &self.wrapped_key)?);
-        let key: [u8; 32] = raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| CryptoError::InvalidSecretKey)?;
-        Ok(Zeroizing::new(key))
+fn available(info: &SecretInfo, wanted: &SecretUse<'_>) -> Result<(), String> {
+    let name = &info.name;
+    if !wanted.trusted {
+        return Err(format!("'{name}' is not given to code from outside the project"));
     }
-
-    fn open(&self, keys: &KeyRing, owner: &str) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
-        let key = self.unwrap_key(keys, owner)?;
-        let aad = context(owner, &self.info.name, "value");
-        Ok(Zeroizing::new(aead_open_dek(&key, &self.nonce, &aad, &self.sealed)?))
+    if let Some(ids) = &info.repo_ids
+        && !ids.contains(&wanted.repo.id)
+    {
+        return Err(format!("'{name}' is not shared with this repository"));
     }
-
-    fn available(&self, wanted: &SecretUse<'_>) -> Result<(), String> {
-        let name = &self.info.name;
-        if !wanted.trusted {
-            return Err(format!("'{name}' is not given to code from outside the project"));
-        }
-        if let Some(ids) = &self.info.repo_ids
-            && !ids.contains(&wanted.repo.id)
-        {
-            return Err(format!("'{name}' is not shared with this repository"));
-        }
-        if let Some(environment) = &self.info.environment
-            && wanted.environment != Some(environment)
-        {
-            return Err(format!("'{name}' is only for deployments to '{environment}'"));
-        }
-        if !self.info.branches.is_empty()
-            && !wanted
-                .on_branch
-                .is_some_and(|branch| matches_any(&self.info.branches, branch))
-        {
-            return Err(format!(
-                "'{name}' is only for changes that landed on {}",
-                self.info.branches.join(", ")
-            ));
-        }
-        Ok(())
+    if let Some(environment) = &info.environment
+        && wanted.environment != Some(environment)
+    {
+        return Err(format!("'{name}' is only for deployments to '{environment}'"));
     }
+    if !info.branches.is_empty()
+        && !wanted
+            .on_branch
+            .is_some_and(|branch| matches_any(&info.branches, branch))
+    {
+        return Err(format!(
+            "'{name}' is only for changes that landed on {}",
+            info.branches.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn find(
@@ -154,7 +90,7 @@ pub fn open_secrets(
     for name in names {
         let (owner, secret) = find(tx, wanted.repo, name)?
             .ok_or_else(|| PlatformError::Blocked(format!("there is no secret '{name}'")))?;
-        secret.available(wanted).map_err(PlatformError::Blocked)?;
+        available(&secret.info, wanted).map_err(PlatformError::Blocked)?;
         opened.insert(name.clone(), secret.open(keys, &owner)?);
     }
     Ok(opened)
@@ -177,35 +113,6 @@ pub fn seal_for_runner(
         .collect()
 }
 
-pub fn rewrap_secrets(
-    tx: &mut Transaction,
-    keys: &KeyRing,
-    after: Option<&str>,
-    limit: usize,
-) -> Result<(usize, Option<String>), PlatformError> {
-    let current = keys.current();
-    let recipient = current.vault.public_key();
-    let page: Vec<(String, StoredSecret)> = tx.list(SECRETS, "", after, limit)?;
-    let next = (page.len() == limit)
-        .then(|| page.last().map(|(key, _)| key.clone()))
-        .flatten();
-    let mut changed = 0;
-    for (place, mut secret) in page {
-        if secret.wrapped_key.recipient_key_id == recipient.key_id {
-            continue;
-        }
-        let Some((owner, _)) = place.split_once('/') else {
-            continue;
-        };
-        let key = secret.unwrap_key(keys, owner)?;
-        secret.wrapped_key =
-            recipient.seal(&context(owner, &secret.info.name, "key"), key.as_slice())?;
-        tx.put(SECRETS, &place, &secret)?;
-        changed += 1;
-    }
-    Ok((changed, next))
-}
-
 struct Setting<'a> {
     owner: &'a str,
     info: SecretInfo,
@@ -224,42 +131,9 @@ fn set_secret(
             "a secret holds 1 to {LARGEST_SECRET} bytes"
         )));
     }
-    let stored = seal(service.keys(), new.owner, new.info, new.value.as_bytes())?;
+    let stored = StoredSecret::seal(service.keys(), new.owner, new.info, new.value.as_bytes())?;
     tx.put(SECRETS, &format!("{}/{}", new.owner, stored.info.name), &stored)?;
     Ok(stored.info)
-}
-
-pub fn store_own_secret(
-    service: &PlatformService,
-    tx: &mut Transaction,
-    owner: &str,
-    name: &str,
-    value: &str,
-    now_ns: i64,
-) -> Result<(), PlatformError> {
-    let info = SecretInfo {
-        name: name.to_string(),
-        environment: None,
-        branches: Vec::new(),
-        repo_ids: None,
-        hosts: BTreeSet::new(),
-        set_by: "oaktree".to_string(),
-        set_at_ns: now_ns,
-    };
-    let stored = seal(service.keys(), owner, info, value.as_bytes())?;
-    Ok(tx.put(SECRETS, &format!("{owner}/{name}"), &stored)?)
-}
-
-pub fn open_own_secret(
-    service: &PlatformService,
-    tx: &mut Transaction,
-    owner: &str,
-    name: &str,
-) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
-    match tx.get::<StoredSecret>(SECRETS, &format!("{owner}/{name}"))? {
-        Some(held) => Ok(Some(held.open(service.keys(), owner)?)),
-        None => Ok(None),
-    }
 }
 
 fn list_secrets(
@@ -283,7 +157,7 @@ fn delete_secret(tx: &mut Transaction, owner: &str, name: &str) -> Result<(), Pl
     Ok(tx.delete(SECRETS, &place)?)
 }
 
-impl Run for SetSecret {
+impl Run<PlatformService> for SetSecret {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<SecretInfo, PlatformError> {
         let repo_id = cx.target().id.clone();
         let info = SecretInfo {
@@ -306,14 +180,14 @@ impl Run for SetSecret {
     }
 }
 
-impl Run for ListSecrets {
+impl Run<PlatformService> for ListSecrets {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<SecretInfo>, PlatformError> {
         let repo_id = cx.target().id.clone();
         list_secrets(cx.tx, &repo_id, self.after.as_deref(), self.limit)
     }
 }
 
-impl Run for DeleteSecret {
+impl Run<PlatformService> for DeleteSecret {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
         let repo_id = cx.target().id.clone();
         delete_secret(cx.tx, &repo_id, &self.name)?;
@@ -321,7 +195,7 @@ impl Run for DeleteSecret {
     }
 }
 
-impl Run for SetOrgSecret {
+impl Run<PlatformService> for SetOrgSecret {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<SecretInfo, PlatformError> {
         let org_id = cx.target().id.clone();
         let repo_ids = match &self.repos {
@@ -348,14 +222,14 @@ impl Run for SetOrgSecret {
     }
 }
 
-impl Run for ListOrgSecrets {
+impl Run<PlatformService> for ListOrgSecrets {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<SecretInfo>, PlatformError> {
         let org_id = cx.target().id.clone();
         list_secrets(cx.tx, &org_id, self.after.as_deref(), self.limit)
     }
 }
 
-impl Run for DeleteOrgSecret {
+impl Run<PlatformService> for DeleteOrgSecret {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
         let org_id = cx.target().id.clone();
         delete_secret(cx.tx, &org_id, &self.name)?;
@@ -363,7 +237,7 @@ impl Run for DeleteOrgSecret {
     }
 }
 
-impl Run for CallWithSecret {
+impl Run<PlatformService> for CallWithSecret {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<CallResult, PlatformError> {
         let repo = crate::repos::require_repo(cx.tx, &cx.permit.target().id)?;
         let (owner, secret) = find(cx.tx, &repo, &self.name)?

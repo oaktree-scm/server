@@ -162,7 +162,7 @@ fn remove_runner(
 
 macro_rules! runner_operations {
     ($set:ident $list:ident $remove:ident, |$cx:ident| $org_id:expr) => {
-        impl Run for $set {
+        impl Run<PlatformService> for $set {
             fn run(&self, $cx: &mut Cx<'_, Self>) -> Result<Runner, PlatformError> {
                 let org_id: Option<String> = $org_id;
                 let by = $cx.actor().to_string();
@@ -185,14 +185,14 @@ macro_rules! runner_operations {
             }
         }
 
-        impl Run for $list {
+        impl Run<PlatformService> for $list {
             fn run(&self, $cx: &mut Cx<'_, Self>) -> Result<Page<Runner>, PlatformError> {
                 let org_id: Option<String> = $org_id;
                 list_pool($cx.tx, pool_of(org_id.as_deref()), self.after.as_deref(), self.limit)
             }
         }
 
-        impl Run for $remove {
+        impl Run<PlatformService> for $remove {
             fn run(&self, $cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
                 let org_id: Option<String> = $org_id;
                 remove_runner($cx.service, $cx.tx, pool_of(org_id.as_deref()), &self.name)?;
@@ -206,7 +206,7 @@ runner_operations! { SetRunner ListRunners RemoveRunner, |cx| Some(cx.target().i
 
 runner_operations! { SetHostedRunner ListHostedRunners RemoveHostedRunner, |cx| None }
 
-impl PublicRun for SignInRunner {
+impl PublicRun<PlatformService> for SignInRunner {
     fn run(&self, cx: &mut PublicCx<'_>) -> Result<IssuedToken, PlatformError> {
         let input = self;
         let refused = || AuthError::ImpersonationBlocked(input.proof.subject.clone());
@@ -376,7 +376,7 @@ fn fitting(
     Ok(waiting)
 }
 
-impl Run for LeaseJob {
+impl Run<PlatformService> for LeaseJob {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Option<LeasedJob>, PlatformError> {
         let runner = this_runner(cx)?;
         if runner.paused {
@@ -580,7 +580,7 @@ fn lost() -> PlatformError {
     PlatformError::Conflict("this lease has ended; stop the job".to_string())
 }
 
-impl Run for RenewJobLease {
+impl Run<PlatformService> for RenewJobLease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<LeaseAnswer, PlatformError> {
         let stop = LeaseAnswer {
             keep_going: false,
@@ -611,7 +611,7 @@ impl Run for RenewJobLease {
     }
 }
 
-impl Run for WriteLog {
+impl Run<PlatformService> for WriteLog {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<LogPart, PlatformError> {
         let (repo, mut job) = held_job(cx, &self.place)?.ok_or_else(lost)?;
         if self.text.len() > LARGEST_LOG_PART || self.part >= MOST_LOG_PARTS {
@@ -642,7 +642,7 @@ impl Run for WriteLog {
     }
 }
 
-impl Run for FinishJob {
+impl Run<PlatformService> for FinishJob {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<CheckState, PlatformError> {
         let runner = this_runner(cx)?;
         let (repo, mut job) = held_job(cx, &self.place)?.ok_or_else(lost)?;
@@ -699,7 +699,7 @@ impl Run for FinishJob {
     }
 }
 
-impl Run for GiveBackJob {
+impl Run<PlatformService> for GiveBackJob {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<CheckState, PlatformError> {
         let (repo, mut job) = held_job(cx, &self.place)?.ok_or_else(lost)?;
         let reason: String = self.reason.chars().take(LONGEST_REASON).collect();
@@ -722,7 +722,7 @@ fn try_elsewhere(
     scheduler.requeue(repo, job, now_ns)
 }
 
-impl Run for IssueJobIdentity {
+impl Run<PlatformService> for IssueJobIdentity {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<String, PlatformError> {
         let Subject::Job(who) = cx.permit.subject().clone() else {
             return Err(PlatformError::Blocked("only a running job has an identity".to_string()));

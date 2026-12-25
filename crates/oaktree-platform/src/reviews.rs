@@ -193,7 +193,7 @@ where
     Ok(())
 }
 
-impl Run for CreateReview {
+impl Run<PlatformService> for CreateReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Review, PlatformError> {
         check_title(&self.title)?;
         check_body(&self.description)?;
@@ -244,7 +244,7 @@ impl Run for CreateReview {
     }
 }
 
-impl Run for UpdateReview {
+impl Run<PlatformService> for UpdateReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Review, PlatformError> {
         let repo_id = cx.target().id.clone();
         let mut review = load_review(cx.tx, &repo_id, self.number)?;
@@ -350,7 +350,7 @@ where
         .collect()
 }
 
-impl Run for GetReview {
+impl Run<PlatformService> for GetReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ReviewDetail, PlatformError> {
         let repo_id = cx.target().id.clone();
         let review = load_review(cx.tx, &repo_id, self.number)?;
@@ -365,7 +365,7 @@ impl Run for GetReview {
     }
 }
 
-impl Run for ListReviews {
+impl Run<PlatformService> for ListReviews {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Review>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         list_page(
@@ -383,7 +383,7 @@ impl Run for ListReviews {
     }
 }
 
-impl Run for DiffReview {
+impl Run<PlatformService> for DiffReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<FileDiff>, PlatformError> {
         let repo_id = cx.target().id.clone();
         let review = load_review(cx.tx, &repo_id, self.number)?;
@@ -402,7 +402,7 @@ impl Run for DiffReview {
     }
 }
 
-impl Run for CommentOnReview {
+impl Run<PlatformService> for CommentOnReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ReviewComment, PlatformError> {
         check_body(&self.body)?;
         if let Some(path) = &self.path {
@@ -470,7 +470,7 @@ fn check_place(
     }))
 }
 
-impl Run for ResolveComment {
+impl Run<PlatformService> for ResolveComment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ReviewComment, PlatformError> {
         let repo_id = cx.target().id.clone();
         let review = load_review(cx.tx, &repo_id, self.number)?;
@@ -491,7 +491,7 @@ impl Run for ResolveComment {
     }
 }
 
-impl Run for ListReviewComments {
+impl Run<PlatformService> for ListReviewComments {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<ReviewComment>, PlatformError> {
         let prefix = format!("{}/", numbered(&cx.target().id, self.number));
         let permit = cx.permit;
@@ -506,7 +506,7 @@ impl Run for ListReviewComments {
     }
 }
 
-impl Run for GiveVerdict {
+impl Run<PlatformService> for GiveVerdict {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<WeighedVerdict, PlatformError> {
         check_body(&self.note)?;
         let repo_id = cx.target().id.clone();
@@ -572,7 +572,7 @@ impl Run for GiveVerdict {
     }
 }
 
-impl Run for LandReview {
+impl Run<PlatformService> for LandReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<LandReport, PlatformError> {
         let repo_id = cx.target().id.clone();
         let review = load_review(cx.tx, &repo_id, self.number)?;

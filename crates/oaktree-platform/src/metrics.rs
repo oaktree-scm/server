@@ -1,4 +1,4 @@
-use crate::PlatformError;
+use crate::{PlatformError, PlatformService};
 use crate::experiments::Better;
 use crate::objects::is_admitted;
 use crate::operation::{Cx, Page, Run, list_page};
@@ -48,7 +48,7 @@ fn check_name(name: &str) -> Result<(), PlatformError> {
     }
 }
 
-impl Run for RecordMetric {
+impl Run<PlatformService> for RecordMetric {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Measurement, PlatformError> {
         check_name(&self.name)?;
         validate_clean_text(&self.unit, LONGEST_UNIT)?;
@@ -106,7 +106,7 @@ impl Run for RecordMetric {
     }
 }
 
-impl Run for ListMetrics {
+impl Run<PlatformService> for ListMetrics {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Measurement>, PlatformError> {
         let mut prefix = format!("{}/", cx.target().id);
         if let Some(name) = &self.name {

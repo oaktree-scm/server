@@ -427,7 +427,7 @@ impl PlatformService {
     }
 }
 
-impl Run for SetEnvironment {
+impl Run<PlatformService> for SetEnvironment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Environment, PlatformError> {
         validate_slug(&self.name)?;
         self.rules.check()?;
@@ -442,14 +442,14 @@ impl Run for SetEnvironment {
     }
 }
 
-impl Run for ListEnvironments {
+impl Run<PlatformService> for ListEnvironments {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Environment>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         list_page(cx.tx, ENVIRONMENTS, &prefix, self.after.as_deref(), self.limit, |_| true)
     }
 }
 
-impl Run for RemoveEnvironment {
+impl Run<PlatformService> for RemoveEnvironment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
         let repo_id = cx.target().id.clone();
         load_environment(cx.tx, &repo_id, &self.name)?;
@@ -482,7 +482,7 @@ fn landed_on(
     Ok(None)
 }
 
-impl Run for StartDeployment {
+impl Run<PlatformService> for StartDeployment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Deployment, PlatformError> {
         let blocked = |reason: String| Err(PlatformError::Blocked(reason));
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
@@ -554,7 +554,7 @@ impl Run for StartDeployment {
     }
 }
 
-impl Run for ApproveDeployment {
+impl Run<PlatformService> for ApproveDeployment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Deployment, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let mut deployment = load_deployment(cx.tx, &repo.id, self.number)?;
@@ -587,7 +587,7 @@ impl Run for ApproveDeployment {
     }
 }
 
-impl Run for ReportWave {
+impl Run<PlatformService> for ReportWave {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Deployment, PlatformError> {
         if let Some(problem) = &self.problem {
             validate_clean_text(problem, LONGEST_REASON)?;
@@ -613,7 +613,7 @@ impl Run for ReportWave {
     }
 }
 
-impl Run for ReportMetrics {
+impl Run<PlatformService> for ReportMetrics {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Deployment, PlatformError> {
         let sensible = self.samples > 0
             && (0.0..=1.0).contains(&self.error_rate)
@@ -672,7 +672,7 @@ impl Run for ReportMetrics {
     }
 }
 
-impl Run for RollBack {
+impl Run<PlatformService> for RollBack {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Deployment, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let target = load_deployment(cx.tx, &repo.id, self.number)?;
@@ -696,7 +696,7 @@ impl Run for RollBack {
     }
 }
 
-impl Run for StopDeployment {
+impl Run<PlatformService> for StopDeployment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Deployment, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let mut deployment = load_deployment(cx.tx, &repo.id, self.number)?;
@@ -725,14 +725,14 @@ impl Run for StopDeployment {
     }
 }
 
-impl Run for GetDeployment {
+impl Run<PlatformService> for GetDeployment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Deployment, PlatformError> {
         let repo_id = cx.target().id.clone();
         load_deployment(cx.tx, &repo_id, self.number)
     }
 }
 
-impl Run for ListDeployments {
+impl Run<PlatformService> for ListDeployments {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Deployment>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         list_page(

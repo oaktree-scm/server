@@ -551,7 +551,7 @@ impl PlatformService {
     }
 }
 
-impl Run for ListImages {
+impl Run<PlatformService> for ListImages {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<TaggedImage>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         let after = self.after.as_ref().map(|key| format!("{prefix}{key}"));
@@ -566,7 +566,7 @@ impl Run for ListImages {
     }
 }
 
-impl Run for ListImageManifests {
+impl Run<PlatformService> for ListImageManifests {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<ImageManifest>, PlatformError> {
         check_image(&self.image)?;
         let prefix = image_place(&cx.target().id, &self.image, "");
@@ -574,7 +574,7 @@ impl Run for ListImageManifests {
     }
 }
 
-impl Run for DeleteImage {
+impl Run<PlatformService> for DeleteImage {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
         check_image(&self.image)?;
         let repo_id = cx.target().id.clone();

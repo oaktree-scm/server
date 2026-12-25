@@ -1,9 +1,18 @@
 use crate::operation::Entry;
 use std::sync::LazyLock;
 
+macro_rules! entry {
+    (signed_in $operation:ty) => {
+        Entry::signed_in::<$operation>()
+    };
+    (anyone $operation:ty) => {
+        Entry::anyone::<$operation>()
+    };
+}
+
 macro_rules! serve {
     ($($who:ident $module:ident :: $operation:ident),+ $(,)?) => {
-        vec![$(Entry::$who::<crate::$module::$operation>()),+]
+        vec![$(entry!($who oaktree_api::$module::$operation)),+]
     };
 }
 

@@ -447,7 +447,7 @@ fn broken_by(repo: &Repo, run: &PipelineRun, good: ObjectId, now_ns: i64) -> Bre
     }
 }
 
-impl Run for FindBreakage {
+impl Run<PlatformService> for FindBreakage {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Breakage, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let branch = branch_ref(self.branch.as_ref().unwrap_or(&repo.default_branch))?;
@@ -488,14 +488,14 @@ impl Run for FindBreakage {
     }
 }
 
-impl Run for GetBreakage {
+impl Run<PlatformService> for GetBreakage {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Breakage, PlatformError> {
         let repo_id = cx.target().id.clone();
         load_breakage(cx.tx, &repo_id, self.number)
     }
 }
 
-impl Run for ListBreakages {
+impl Run<PlatformService> for ListBreakages {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Breakage>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         list_page(

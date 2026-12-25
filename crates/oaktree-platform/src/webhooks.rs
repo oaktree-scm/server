@@ -107,7 +107,7 @@ fn delivery_message(timestamp_ns: i64, delivery: &str, body: &[u8]) -> Vec<u8> {
     message
 }
 
-impl PublicRun for CheckDelivery {
+impl PublicRun<PlatformService> for CheckDelivery {
     fn run(&self, cx: &mut PublicCx<'_>) -> Result<Checked, PlatformError> {
         let input = self;
         let sent_ns: i64 = input.timestamp.parse().map_err(|_| {
@@ -526,7 +526,7 @@ fn send_again(
 
 macro_rules! webhook_operations {
     ($set:ident $list:ident $remove:ident $deliveries:ident $replay:ident) => {
-        impl Run for $set {
+        impl Run<PlatformService> for $set {
             fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Webhook, PlatformError> {
                 let owner = cx.target().id.clone();
                 let by = cx.actor().to_string();
@@ -545,14 +545,14 @@ macro_rules! webhook_operations {
             }
         }
 
-        impl Run for $list {
+        impl Run<PlatformService> for $list {
             fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Webhook>, PlatformError> {
                 let prefix = format!("{}/", cx.target().id);
                 list_page(cx.tx, HOOKS, &prefix, self.after.as_deref(), self.limit, |_| true)
             }
         }
 
-        impl Run for $remove {
+        impl Run<PlatformService> for $remove {
             fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
                 let owner = cx.target().id.clone();
                 remove_hook(cx.tx, &owner, self.id)?;
@@ -560,7 +560,7 @@ macro_rules! webhook_operations {
             }
         }
 
-        impl Run for $deliveries {
+        impl Run<PlatformService> for $deliveries {
             fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Delivery>, PlatformError> {
                 let prefix = format!("{}/", hook_place(&cx.target().id, self.id));
                 list_page(
@@ -574,7 +574,7 @@ macro_rules! webhook_operations {
             }
         }
 
-        impl Run for $replay {
+        impl Run<PlatformService> for $replay {
             fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Delivery, PlatformError> {
                 let owner = cx.target().id.clone();
                 send_again(cx.tx, &owner, self.id, self.event, cx.now_ns)

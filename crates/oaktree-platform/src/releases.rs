@@ -233,7 +233,7 @@ impl PlatformService {
     }
 }
 
-impl Run for WriteNotes {
+impl Run<PlatformService> for WriteNotes {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Notes, PlatformError> {
         let repo_id = cx.target().id.clone();
         let change = resolve(cx.tx, &repo_id, &self.revision)?;
@@ -251,7 +251,7 @@ impl Run for WriteNotes {
     }
 }
 
-impl Run for CreateRelease {
+impl Run<PlatformService> for CreateRelease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Release, PlatformError> {
         check_tag(&self.tag)?;
         let title = self.title.clone().unwrap_or_else(|| self.tag.clone());
@@ -310,7 +310,7 @@ impl Run for CreateRelease {
     }
 }
 
-impl Run for UpdateRelease {
+impl Run<PlatformService> for UpdateRelease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Release, PlatformError> {
         let repo_id = cx.target().id.clone();
         let mut release = match self.prerelease {
@@ -332,7 +332,7 @@ impl Run for UpdateRelease {
     }
 }
 
-impl Run for AddAsset {
+impl Run<PlatformService> for AddAsset {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Asset, PlatformError> {
         check_asset_name(&self.name)?;
         let plain = self.content_type.contains('/')
@@ -399,7 +399,7 @@ impl Run for AddAsset {
     }
 }
 
-impl Run for RemoveAsset {
+impl Run<PlatformService> for RemoveAsset {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
         let repo_id = cx.target().id.clone();
         let mut release = draft(cx.tx, &repo_id, &self.tag)?;
@@ -410,7 +410,7 @@ impl Run for RemoveAsset {
     }
 }
 
-impl Run for PublishRelease {
+impl Run<PlatformService> for PublishRelease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Release, PlatformError> {
         let repo = cx.permit.target();
         let mut release = draft(cx.tx, &repo.id, &self.tag)?;
@@ -473,7 +473,7 @@ impl Run for PublishRelease {
     }
 }
 
-impl Run for YankRelease {
+impl Run<PlatformService> for YankRelease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Release, PlatformError> {
         for text in [Some(&self.reason), self.advisory.as_ref()].into_iter().flatten() {
             validate_clean_text(text, LONGEST_REASON)?;
@@ -516,7 +516,7 @@ fn may_see_drafts<A: Action>(permit: &Permit<A, RepoRef>) -> bool {
     permit.may(oaktree_auth::Permissions::RELEASES)
 }
 
-impl Run for GetRelease {
+impl Run<PlatformService> for GetRelease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Release, PlatformError> {
         let repo_id = cx.target().id.clone();
         let missing = || PlatformError::NotFound(format!("release '{}'", self.tag));
@@ -533,7 +533,7 @@ impl Run for GetRelease {
     }
 }
 
-impl Run for ListReleases {
+impl Run<PlatformService> for ListReleases {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Release>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         let drafts = may_see_drafts(cx.permit);
@@ -548,7 +548,7 @@ impl Run for ListReleases {
     }
 }
 
-impl Run for DeleteRelease {
+impl Run<PlatformService> for DeleteRelease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
         let repo_id = cx.target().id.clone();
         draft(cx.tx, &repo_id, &self.tag)?;

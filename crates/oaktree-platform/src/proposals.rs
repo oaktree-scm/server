@@ -1,40 +1,21 @@
-use crate::{PlatformError, registry};
+use crate::{PlatformError, PlatformService, registry};
 use crate::directory::find_org;
 use crate::issues::next_number;
-use crate::operation::{Approval, Commits, Cx, Entry, Page, Run, list_page};
-use crate::orgs::Org;
+use crate::operation::{Approval, Cx, Entry, Page, Run, list_page};
 use oaktree_auth::{OrgName, Ttl};
 use oaktree_core::validate_clean_text;
+use oaktree_iam::second_person::needs_second_person;
 use oaktree_storage::Transaction;
 use serde_json::json;
-use std::collections::BTreeSet;
 pub use oaktree_api::proposals::*;
 
 const PROPOSALS: &str = "sys.proposals";
 const OPEN_FOR: Ttl = Ttl::days(7);
 const LONGEST_REASON: usize = 4096;
 const MOST_INPUT: usize = 64 * 1024;
-const ALWAYS_GUARDED: [&str; 2] = ["org.update", "member.set"];
 
 fn find_operation(name: &str) -> Result<&'static Entry, PlatformError> {
     registry::find(name).ok_or_else(|| PlatformError::NotFound(format!("operation '{name}'")))
-}
-
-pub fn check_guard_list(names: &BTreeSet<String>) -> Result<(), PlatformError> {
-    for name in names {
-        let entry = find_operation(name)?;
-        if entry.spec.reads() || entry.spec.commits != Commits::Together {
-            return Err(PlatformError::Validation(format!(
-                "'{name}' can't wait for a second person"
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub fn needs_second_person(org: &Org, operation: &str) -> bool {
-    let guarded = &org.second_person;
-    guarded.contains(operation) || (!guarded.is_empty() && ALWAYS_GUARDED.contains(&operation))
 }
 
 fn place(org_id: &str, number: u64) -> String {
@@ -46,7 +27,7 @@ fn load(tx: &mut Transaction, org_id: &str, number: u64) -> Result<Proposal, Pla
         .ok_or_else(|| PlatformError::NotFound(format!("proposal {number}")))
 }
 
-impl Run for CreateProposal {
+impl Run<PlatformService> for CreateProposal {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Proposal, PlatformError> {
         validate_clean_text(&self.reason, LONGEST_REASON)?;
         if serde_json::to_vec(&self.input)?.len() > MOST_INPUT {
@@ -91,7 +72,7 @@ impl Run for CreateProposal {
     }
 }
 
-impl Run for ApproveProposal {
+impl Run<PlatformService> for ApproveProposal {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Carried, PlatformError> {
         let org_id = cx.target().id.clone();
         let mut proposal = load(cx.tx, &org_id, self.number)?;
@@ -125,7 +106,7 @@ impl Run for ApproveProposal {
     }
 }
 
-impl Run for WithdrawProposal {
+impl Run<PlatformService> for WithdrawProposal {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Proposal, PlatformError> {
         let org_id = cx.target().id.clone();
         let mut proposal = load(cx.tx, &org_id, self.number)?;
@@ -145,7 +126,7 @@ impl Run for WithdrawProposal {
     }
 }
 
-impl Run for ListProposals {
+impl Run<PlatformService> for ListProposals {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Proposal>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         let now = cx.now_ns;

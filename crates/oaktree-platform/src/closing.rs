@@ -51,7 +51,7 @@ fn close(tx: &mut Transaction, mut org: Org, now_ns: i64) -> Result<Org, Platfor
     Ok(org)
 }
 
-impl Run for DeleteOrg {
+impl Run<PlatformService> for DeleteOrg {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Org, PlatformError> {
         if !cx.permit.is_person() {
             return Err(PlatformError::Blocked("a person has to do this".to_string()));
@@ -67,7 +67,7 @@ impl Run for DeleteOrg {
     }
 }
 
-impl Run for AdministerOrg {
+impl Run<PlatformService> for AdministerOrg {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Org, PlatformError> {
         let mut org = crate::directory::find_org(cx.tx, OrgName(&self.org))?;
         if self.resume && self.suspend.is_some() {
@@ -95,7 +95,7 @@ impl Run for AdministerOrg {
     }
 }
 
-impl Run for ShowUsage {
+impl Run<PlatformService> for ShowUsage {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<OrgUsage, PlatformError> {
         let org = require_org(cx.tx, &cx.target().id.clone())?;
         let mut largest = Vec::new();
@@ -119,7 +119,7 @@ impl Run for ShowUsage {
     }
 }
 
-impl Run for ExportAccount {
+impl Run<PlatformService> for ExportAccount {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountExport, PlatformError> {
         let account = own_account(cx.tx, cx.permit.subject())?;
         let organizations = memberships_of(cx.tx, &account.id)?;
@@ -141,7 +141,7 @@ impl Run for ExportAccount {
     }
 }
 
-impl Run for DeleteAccount {
+impl Run<PlatformService> for DeleteAccount {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountView, PlatformError> {
         if !cx.permit.is_person() {
             return Err(PlatformError::Blocked("only you can do this yourself".to_string()));

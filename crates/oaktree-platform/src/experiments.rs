@@ -1,4 +1,4 @@
-use crate::PlatformError;
+use crate::{PlatformError, PlatformService};
 use crate::issues::{check_body, check_title, next_number};
 use crate::landing::{LandReport, StackLanding, Via};
 use crate::operation::{Cx, Operation, Page, Run, list_page};
@@ -33,7 +33,7 @@ fn save(tx: &mut Transaction, repo_id: &str, one: &Experiment) -> Result<(), Pla
     Ok(tx.put(EXPERIMENTS, &place(repo_id, one.number), one)?)
 }
 
-impl Run for StartExperiment {
+impl Run<PlatformService> for StartExperiment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Experiment, PlatformError> {
         check_title(&self.title)?;
         check_body(&self.description)?;
@@ -77,7 +77,7 @@ impl Run for StartExperiment {
     }
 }
 
-impl Run for SubmitAttempts {
+impl Run<PlatformService> for SubmitAttempts {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Briefing, PlatformError> {
         if self.attempts.is_empty() || self.attempts.len() > MOST_AT_ONCE {
             return Err(PlatformError::Validation(format!("send 1 to {MOST_AT_ONCE} attempts")));
@@ -167,7 +167,7 @@ fn briefing(
     })
 }
 
-impl Run for GetExperiment {
+impl Run<PlatformService> for GetExperiment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Briefing, PlatformError> {
         let repo_id = cx.target().id.clone();
         let experiment = load(cx.tx, &repo_id, self.number)?;
@@ -175,14 +175,14 @@ impl Run for GetExperiment {
     }
 }
 
-impl Run for ListExperiments {
+impl Run<PlatformService> for ListExperiments {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Experiment>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         list_page(cx.tx, EXPERIMENTS, &prefix, self.after.as_deref(), self.limit, |_| true)
     }
 }
 
-impl Run for ListAttempts {
+impl Run<PlatformService> for ListAttempts {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Attempt>, PlatformError> {
         let prefix = format!("{}/", place(&cx.target().id, self.number));
         list_page(cx.tx, ATTEMPTS, &prefix, self.after.as_deref(), self.limit, |_| true)
@@ -200,7 +200,7 @@ where
     Err(PlatformError::Blocked(format!("'{by}' runs this experiment")))
 }
 
-impl Run for StopExperiment {
+impl Run<PlatformService> for StopExperiment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Experiment, PlatformError> {
         let repo_id = cx.target().id.clone();
         let mut experiment = load(cx.tx, &repo_id, self.number)?;
@@ -216,7 +216,7 @@ impl Run for StopExperiment {
     }
 }
 
-impl Run for LandWinner {
+impl Run<PlatformService> for LandWinner {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<LandReport, PlatformError> {
         let repo_id = cx.target().id.clone();
         let experiment = load(cx.tx, &repo_id, self.number)?;

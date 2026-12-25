@@ -3,9 +3,10 @@ use crate::breakages::REPAIR_ORDERS;
 use crate::directory::validate_slug;
 use crate::merge_queue::{QUEUES, QUEUE_ENTRIES};
 use crate::objects::{ADMITTED, KEPT, POOL, PROOFS, VOUCHED, require_full_view};
-use crate::operation::emit_event;
+use crate::operation::{Cx, Run, emit_event};
 use crate::pipelines::EVERY_LANE;
 use crate::repos::{Repo, adopt_repo, load_repo, require_repo};
+use oaktree_api::admin::{DistrustServer, ListTrustedServers, TrustServer};
 use oaktree_auth::{AdminRepo, Caller, OrgName, OrgRef, RepoName, RepoRef, audit_permit, random_id};
 use oaktree_crypto::{ContentHasher, HybridSignature, ObjectId};
 use oaktree_storage::{
@@ -544,4 +545,27 @@ pub fn trusted_servers(
 ) -> Result<Vec<TrustedServer>, PlatformError> {
     let all: Vec<(String, TrustedServer)> = tx.list(TRUSTED, "", None, PAGE)?;
     Ok(all.into_iter().map(|(_, server)| server).collect())
+}
+
+impl Run<PlatformService> for TrustServer {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<TrustedServer, PlatformError> {
+        let server = TrustedServer {
+            name: self.name.clone(),
+            public_key: self.public_key.clone(),
+        };
+        trust_server(cx.tx, &server)?;
+        Ok(server)
+    }
+}
+
+impl Run<PlatformService> for DistrustServer {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
+        distrust_server(cx.tx, &self.key_id)
+    }
+}
+
+impl Run<PlatformService> for ListTrustedServers {
+    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<TrustedServer>, PlatformError> {
+        trusted_servers(cx.tx)
+    }
 }

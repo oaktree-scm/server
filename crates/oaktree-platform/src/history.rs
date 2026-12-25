@@ -1,4 +1,4 @@
-use crate::PlatformError;
+use crate::{PlatformError, PlatformService};
 use crate::landing::landed_as;
 use crate::objects::is_admitted;
 use crate::operation::{Cx, Run};
@@ -11,7 +11,7 @@ pub use oaktree_api::history::*;
 const MOST_HELD: usize = 64;
 const MOST_CHANGES: usize = 4000;
 
-impl Run for ShowHistory {
+impl Run<PlatformService> for ShowHistory {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<History, PlatformError> {
         if self.have.len() > MOST_HELD {
             return Err(PlatformError::Validation(format!("name at most {MOST_HELD} changes")));

@@ -1,4 +1,4 @@
-use crate::PlatformError;
+use crate::{PlatformError, PlatformService};
 use crate::directory::check_shown_name;
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::reviews::load_review;
@@ -57,7 +57,7 @@ fn check_assignees(tx: &mut Transaction, names: &BTreeSet<String>) -> Result<(),
     Ok(())
 }
 
-impl Run for CreateIssue {
+impl Run<PlatformService> for CreateIssue {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Issue, PlatformError> {
         check_title(&self.title)?;
         check_body(&self.body)?;
@@ -95,14 +95,14 @@ impl Run for CreateIssue {
     }
 }
 
-impl Run for GetIssue {
+impl Run<PlatformService> for GetIssue {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Issue, PlatformError> {
         let repo_id = cx.target().id.clone();
         load_issue(cx.tx, &repo_id, self.number)
     }
 }
 
-impl Run for ListIssues {
+impl Run<PlatformService> for ListIssues {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Issue>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         list_page(
@@ -120,7 +120,7 @@ impl Run for ListIssues {
     }
 }
 
-impl Run for UpdateIssue {
+impl Run<PlatformService> for UpdateIssue {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Issue, PlatformError> {
         let repo_id = cx.target().id.clone();
         let mut issue = load_issue(cx.tx, &repo_id, self.number)?;
@@ -166,7 +166,7 @@ impl Run for UpdateIssue {
     }
 }
 
-impl Run for CommentOnIssue {
+impl Run<PlatformService> for CommentOnIssue {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Comment, PlatformError> {
         check_body(&self.body)?;
         let repo_id = cx.target().id.clone();
@@ -188,7 +188,7 @@ impl Run for CommentOnIssue {
     }
 }
 
-impl Run for EditIssueComment {
+impl Run<PlatformService> for EditIssueComment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Comment, PlatformError> {
         check_body(&self.body)?;
         let place = numbered(&numbered(&cx.target().id, self.number), self.id);
@@ -206,7 +206,7 @@ impl Run for EditIssueComment {
     }
 }
 
-impl Run for ListIssueComments {
+impl Run<PlatformService> for ListIssueComments {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Comment>, PlatformError> {
         let prefix = format!("{}/", numbered(&cx.target().id, self.number));
         list_page(cx.tx, COMMENTS, &prefix, self.after.as_deref(), self.limit, |_| true)
@@ -249,7 +249,7 @@ pub fn close_referenced(
     Ok(())
 }
 
-impl Run for SetCampaign {
+impl Run<PlatformService> for SetCampaign {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Campaign, PlatformError> {
         check_title(&self.title)?;
         check_body(&self.objective)?;
@@ -293,7 +293,7 @@ impl Run for SetCampaign {
     }
 }
 
-impl Run for ListCampaigns {
+impl Run<PlatformService> for ListCampaigns {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Campaign>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
         list_page(cx.tx, CAMPAIGNS, &prefix, self.after.as_deref(), self.limit, |_| true)
