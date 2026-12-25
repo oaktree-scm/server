@@ -5,7 +5,7 @@ use crate::objects::{is_vouched, require_admitted};
 use crate::operation::{Cx, Page, Run, emit_as, list_page};
 use crate::pipeline_spec::{PROJECT_FILE, ProjectFile, Trigger, check_patterns, matches_any};
 use crate::pipelines::{PipelineRun, Purpose, Scheduler, Start};
-use crate::refs::{all_refs, resolve};
+use crate::refs::{protected_tips, resolve};
 use crate::repos::{Repo, load_repo, require_repo};
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::Ttl;
@@ -686,10 +686,8 @@ fn landed_on(
     rules: &Rules,
     change: &ObjectId,
 ) -> Result<Option<String>, PlatformError> {
-    for (name, tip) in all_refs(cx.tx, &repo.id)? {
-        if name.starts_with("heads/")
-            && repo.is_protected(&name)
-            && matches_any(&rules.branches, &name)
+    for (name, tip) in protected_tips(cx.tx, repo)? {
+        if matches_any(&rules.branches, &name)
             && cx.service.engine().is_ancestor(change, &tip)?
         {
             return Ok(Some(name));

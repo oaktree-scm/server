@@ -9,7 +9,10 @@ use oaktree_platform::accounts::{SignIn, open_account};
 use oaktree_platform::egress::{Egress, NoEgress};
 use oaktree_platform::operation::{Options, Requester};
 use oaktree_platform::{ErrorKind, PlatformError, PlatformService, Settings, registry};
-use oaktree_storage::{MvccCatalog, ObjectKind, RawCasWireFrame, SegmentCas, SegmentCasConfig};
+use counted::{Counted, Reads};
+use oaktree_storage::{
+    MetaStore, MvccCatalog, ObjectKind, RawCasWireFrame, RedbStore, SegmentCas, SegmentCasConfig,
+};
 use serde_json::{Map, Value};
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -20,6 +23,7 @@ use tokio::runtime::Runtime;
 
 const FIRST_MOMENT: i64 = 1_800_000_000_000_000_000;
 
+pub mod counted;
 pub mod office;
 pub mod runner;
 
@@ -31,6 +35,7 @@ type Signed = (ObjectId, Vec<(ObjectKind, Vec<u8>)>);
 pub struct World {
     pub service: Arc<PlatformService>,
     clock: AtomicI64,
+    pub reads: Reads,
     root: Arc<RootKey>,
     _sharded: Option<Sharded>,
     _dir: tempfile::TempDir,
@@ -77,16 +82,23 @@ impl World {
             SegmentCasConfig::default(),
         )?);
         let sharded = std::env::var_os("OAK_TEST_SHARDED").map(|_| sharded(dir.path())).transpose()?;
-        let catalog = Arc::new(match &sharded {
-            Some((_, cluster)) => MvccCatalog::with_store(Arc::new(ClusterStore(Arc::clone(cluster)))),
-            None => MvccCatalog::open(dir.path().join("catalog.redb"))?,
-        });
+        let store: Arc<dyn MetaStore> = match &sharded {
+            Some((_, cluster)) => Arc::new(ClusterStore(Arc::clone(cluster))),
+            None => Arc::new(RedbStore::open(dir.path().join("catalog.redb"))?),
+        };
+        let reads = Reads::default();
+        let counted = Counted {
+            store,
+            reads: reads.clone(),
+        };
+        let catalog = Arc::new(MvccCatalog::with_store(Arc::new(counted)));
         let engine = Arc::new(DerivationEngine::new(cas, catalog));
         let root = Arc::new(RootKey::generate()?);
         let service = PlatformService::new(engine, Arc::clone(&root), settings, FIRST_MOMENT)?;
         Ok(Self {
             service: Arc::new(service.with_egress(egress)),
             clock: AtomicI64::new(FIRST_MOMENT),
+            reads,
             root,
             _sharded: sharded,
             _dir: dir,
@@ -101,6 +113,7 @@ impl World {
         self.service = Arc::new(service);
         Ok(())
     }
+
 
     pub fn now(&self) -> i64 {
         self.clock.fetch_add(1_000_000_000, Ordering::Relaxed)

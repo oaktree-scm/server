@@ -1,5 +1,5 @@
 use crate::PlatformError;
-use crate::orgs::{Fleet, Org, Role, load_fleet, load_member, load_org, teams_of};
+use crate::orgs::{Fleet, Org, Role, load_fleet, load_member, load_org, team_role, teams_of};
 use crate::repos::{Repo, Visibility, load_repo};
 use oaktree_auth::{
     AuthError, CapabilityToken, Directory, Grant, Identity, OrgName, OrgRef, Permissions, RepoName, RepoRef,
@@ -255,10 +255,10 @@ fn repo_standing(
                     }
                 }
                 for team in teams_of(tx, &org.id, id)? {
-                    if let Some(role) = team.repos.get(&repo.id) {
+                    if let Some(role) = team_role(tx, &org.id, &team, &repo.id)? {
                         standing.permissions = standing.permissions.union(role.permissions());
                     }
-                    standing.teams.insert(team.slug);
+                    standing.teams.insert(team);
                 }
             }
             if let Some(role) = repo.collaborators.get(id) {

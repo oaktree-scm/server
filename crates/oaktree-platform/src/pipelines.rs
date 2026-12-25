@@ -9,7 +9,7 @@ use crate::pipeline_spec::{JobSpec, PROJECT_FILE, Pipeline, ProjectFile, Trigger
 use crate::provenance::record_outputs;
 use crate::refs::resolve;
 use crate::repos::{Repo, branch_ref, load_repo, require_repo};
-use crate::runners::{JobReport, end_lease, inputs_of, why_waiting};
+use crate::runners::{JobReport, end_lease, explain_waiting, inputs_of};
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{AuthEngine, Permissions};
 use oaktree_core::RepoPath;
@@ -925,11 +925,7 @@ impl Run for GetRun {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<RunDetail, PlatformError> {
         let repo = cx.target().clone();
         let mut details = jobs_of(cx.tx, &repo.id, self.number)?;
-        for job in &mut details {
-            if let Some(reason) = why_waiting(cx.tx, &repo.org.id, job)? {
-                job.reason = Some(reason);
-            }
-        }
+        explain_waiting(cx.tx, &repo.org.id, &mut details)?;
         Ok(RunDetail {
             run: load_run(cx.tx, &repo.id, self.number)?,
             details,

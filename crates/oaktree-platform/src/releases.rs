@@ -19,6 +19,7 @@ use std::fmt::Write;
 use std::ops::ControlFlow;
 
 const RELEASES: &str = "repo.releases";
+const PUBLISHED: &str = "repo.published_releases";
 pub const RELEASE_MANIFEST: &[u8] = b"oaktree.release.v1";
 pub const YANK_NOTICE: &[u8] = b"oaktree.release.yank.v1";
 const MOST_ASSETS: usize = 1000;
@@ -104,7 +105,28 @@ fn load(tx: &mut Transaction, repo_id: &str, tag: &str) -> Result<Release, Platf
 }
 
 fn save(tx: &mut Transaction, repo_id: &str, release: &Release) -> Result<(), PlatformError> {
+    if let Some(signed) = &release.published {
+        let newest_first = i64::MAX - signed.content.published_at_ns;
+        let moment = format!("{newest_first:020}/{}", release.tag);
+        let latest = format!("{}{moment}", latest_lane(repo_id));
+        if release.prerelease || release.yanked.is_some() {
+            tx.delete(PUBLISHED, &latest)?;
+        } else {
+            tx.put(PUBLISHED, &latest, &release.tag)?;
+        }
+        let version = format!("{}{moment}", versions_lane(repo_id, &release.tag));
+        tx.put(PUBLISHED, &version, &(&release.tag, release.change))?;
+    }
     Ok(tx.put(RELEASES, &place(repo_id, &release.tag), release)?)
+}
+
+fn latest_lane(repo_id: &str) -> String {
+    format!("{repo_id}/latest/")
+}
+
+fn versions_lane(repo_id: &str, tag: &str) -> String {
+    let component = component_of(tag).map(|path| path.to_string()).unwrap_or_default();
+    format!("{repo_id}/versions/{component}:/")
 }
 
 fn draft(tx: &mut Transaction, repo_id: &str, tag: &str) -> Result<Release, PlatformError> {
@@ -323,31 +345,21 @@ impl PlatformService {
         tag: &str,
         change: &ObjectId,
     ) -> Result<Option<(String, ObjectId)>, PlatformError> {
-        let component = component_of(tag);
-        let others = |one: &Release| one.tag != tag && component_of(&one.tag) == component;
-        for (_, tag, released) in published(tx, repo_id, others)? {
-            if released != *change && self.engine().is_ancestor(&released, change)? {
-                return Ok(Some((tag, released)));
+        let mut found = Ok(None);
+        let versions = versions_lane(repo_id, tag);
+        tx.each(PUBLISHED, &versions, None, RELEASES_AT_ONCE, |_, one: (String, ObjectId), _| {
+            if one.0 == tag || one.1 == *change {
+                return ControlFlow::Continue(());
             }
-        }
-        Ok(None)
+            match self.engine().is_ancestor(&one.1, change) {
+                Ok(false) => return ControlFlow::Continue(()),
+                Ok(true) => found = Ok(Some(one)),
+                Err(error) => found = Err(error.into()),
+            }
+            ControlFlow::Break(())
+        })?;
+        found
     }
-}
-
-fn published(
-    tx: &mut Transaction,
-    repo_id: &str,
-    wanted: impl Fn(&Release) -> bool,
-) -> Result<Vec<(i64, String, ObjectId)>, PlatformError> {
-    let mut held = Vec::new();
-    tx.each(RELEASES, &format!("{repo_id}/"), None, RELEASES_AT_ONCE, |_, one: Release, _| {
-        if let Some(signed) = one.published.as_ref().filter(|_| wanted(&one)) {
-            held.push((signed.content.published_at_ns, one.tag, one.change));
-        }
-        ControlFlow::Continue(())
-    })?;
-    held.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
-    Ok(held)
 }
 
 operation! {
@@ -753,9 +765,8 @@ impl Run for GetRelease {
         let repo_id = cx.target().id.clone();
         let missing = || PlatformError::NotFound(format!("release '{}'", self.tag));
         if self.tag == "latest" {
-            let finished = |one: &Release| !one.prerelease && one.yanked.is_none();
-            let newest = published(cx.tx, &repo_id, finished)?.into_iter().next();
-            let (_, tag, _) = newest.ok_or_else(missing)?;
+            let newest = cx.tx.list(PUBLISHED, &latest_lane(&repo_id), None, 1)?.pop();
+            let (_, tag): (String, String) = newest.ok_or_else(missing)?;
             return load(cx.tx, &repo_id, &tag);
         }
         let release = load(cx.tx, &repo_id, &self.tag)?;

@@ -756,7 +756,7 @@ impl Run for ForkRepo {
             },
         )?;
         cx.tx.put(FORKS, &format!("{}/{}", source.id, repo.id), &())?;
-        for (ref_name, target) in crate::refs::all_refs(cx.tx, &source.id)? {
+        for (ref_name, target) in crate::refs::all_refs(cx.tx, &source.id, "")? {
             cx.tx.move_ref(RefCasRequest {
                 repo_ns: &repo.id,
                 ref_name: &ref_name,

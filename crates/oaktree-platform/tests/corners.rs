@@ -2,8 +2,11 @@ mod support;
 
 use oaktree_auth::{Caller, prove_installation};
 use oaktree_crypto::HybridKeypair;
-use oaktree_platform::{ErrorKind, Settings};
+use oaktree_platform::refs::{all_refs, protected_tips};
+use oaktree_platform::repos::Repo;
+use oaktree_platform::{ErrorKind, PlatformError, Settings};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use support::office::{Office, at, names};
 use support::runner::{hosted, runner};
 use support::{Any, TestResult, World, kind_of};
@@ -260,6 +263,42 @@ fn a_very_long_branch_is_merged_in_parts_and_never_in_half() -> TestResult {
     let end = format!("{}\n", ids.len() - 1);
     assert_eq!(office.read("main", "long.txt")?, json!(end));
     assert_eq!(merge(&json!("side"))?["status"], "nothing_to_do");
+    Ok(())
+}
+
+#[test]
+fn every_protected_branch_is_found_whatever_its_pattern() -> TestResult {
+    let office = Office::open("write")?;
+    for name in ["release/1", "release/2/a", "rel", "stable", "side", "heads/odd", "[x]"] {
+        office.ask("ref.set", json!({ "name": format!("heads/{name}"), "target": office.base }))?;
+    }
+    office.ask("ref.set", json!({ "name": "tags/release/9", "target": office.base }))?;
+    for patterns in [
+        json!([]),
+        json!(["release/*"]),
+        json!(["stable", "rel"]),
+        json!(["heads/stable"]),
+        json!(["heads/rel*"]),
+        json!(["{stable,side}"]),
+        json!(["h*"]),
+        json!(["*"]),
+        json!(["s?*", "release/**"]),
+        json!(["\\[x]"]),
+        json!(["heads/heads/odd", "missing"]),
+    ] {
+        office.ask("repo.set_policy", json!({ "policy": { "protected_branches": patterns } }))?;
+        let repo: Repo = serde_json::from_value(office.ask("repo.get", json!({}))?)?;
+        let (found, wanted) = office.world.service.catalog().look(|tx| -> Result<_, PlatformError> {
+            let found = protected_tips(tx, &repo)?;
+            let mut wanted = all_refs(tx, &repo.id, "")?;
+            wanted.retain(|(name, _)| repo.is_protected(name));
+            Ok((found, wanted))
+        })?;
+        assert_eq!(found.first().map(|(name, _)| name.as_str()), Some("heads/main"));
+        let sorted: BTreeMap<_, _> = found.iter().cloned().collect();
+        assert_eq!(sorted.len(), found.len(), "{patterns}");
+        assert_eq!(sorted, wanted.into_iter().collect(), "{patterns}");
+    }
     Ok(())
 }
 

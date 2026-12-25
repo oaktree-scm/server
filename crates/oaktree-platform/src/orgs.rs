@@ -20,6 +20,7 @@ const MEMBERS: &str = "sys.members";
 const MEMBERSHIPS: &str = "sys.memberships";
 const TEAMS: &str = "sys.teams";
 const TEAM_MEMBERSHIPS: &str = "sys.team_memberships";
+const TEAM_ROLES: &str = "sys.team_roles";
 const FLEETS: &str = "sys.fleets";
 const INVITATIONS: &str = "sys.invitations";
 const INVITED: &str = "sys.invited";
@@ -260,18 +261,23 @@ pub fn teams_of(
     tx: &mut Transaction,
     org_id: &str,
     account: &str,
-) -> Result<Vec<Team>, PlatformError> {
-    let joined: Vec<(String, String)> = tx.list(
-        TEAM_MEMBERSHIPS,
-        &format!("{account}/{org_id}/"),
-        None,
-        usize::MAX,
-    )?;
-    let mut teams = Vec::with_capacity(joined.len());
-    for (_, slug) in joined {
-        teams.extend(load_team(tx, org_id, &slug)?);
-    }
-    Ok(teams)
+) -> Result<Vec<String>, PlatformError> {
+    let prefix = format!("{account}/{org_id}/");
+    let joined: Vec<(String, String)> = tx.list(TEAM_MEMBERSHIPS, &prefix, None, usize::MAX)?;
+    Ok(joined.into_iter().map(|(_, slug)| slug).collect())
+}
+
+fn team_role_place(org_id: &str, team: &str, repo_id: &str) -> String {
+    format!("{org_id}/{team}/{repo_id}")
+}
+
+pub fn team_role(
+    tx: &mut Transaction,
+    org_id: &str,
+    team: &str,
+    repo_id: &str,
+) -> Result<Option<Role>, PlatformError> {
+    Ok(tx.get(TEAM_ROLES, &team_role_place(org_id, team, repo_id))?)
 }
 
 pub fn load_fleet(
@@ -391,6 +397,9 @@ pub fn disband(tx: &mut Transaction, org_id: &str) -> Result<(), PlatformError> 
     for (_, team) in teams {
         for account in &team.members {
             tx.delete(TEAM_MEMBERSHIPS, &format!("{account}/{org_id}/{}", team.slug))?;
+        }
+        for repo_id in team.repos.keys() {
+            tx.delete(TEAM_ROLES, &team_role_place(org_id, &team.slug, repo_id))?;
         }
     }
     let members: Vec<(String, Member)> = tx.list(MEMBERS, &whole, None, usize::MAX)?;
@@ -602,9 +611,12 @@ pub fn drop_member(
     let member = load_member(tx, org_id, account)?
         .ok_or_else(|| PlatformError::NotFound(format!("member {account}")))?;
     check_owner_remains(tx, org_id, &member)?;
-    for mut team in teams_of(tx, org_id, account)? {
-        team.members.remove(account);
-        save_team(auth, tx, org_id, &team, &BTreeSet::from([account.to_string()]))?;
+    for slug in teams_of(tx, org_id, account)? {
+        if let Some(before) = load_team(tx, org_id, &slug)? {
+            let mut team = before.clone();
+            team.members.remove(account);
+            save_team(auth, tx, org_id, &team, Some(&before))?;
+        }
     }
     auth.revoke_all(tx, &membership_name(org_id, account))?;
     tx.delete(MEMBERS, &format!("{org_id}/{account}"))?;
@@ -743,15 +755,24 @@ fn save_team(
     tx: &mut Transaction,
     org_id: &str,
     team: &Team,
-    removed: &BTreeSet<String>,
+    before: Option<&Team>,
 ) -> Result<(), PlatformError> {
     let key = |account: &str| format!("{account}/{org_id}/{}", team.slug);
-    for account in removed {
-        tx.delete(TEAM_MEMBERSHIPS, &key(account))?;
-        auth.revoke_all(tx, &team_place_name(org_id, &team.slug, account))?;
+    if let Some(before) = before {
+        for account in before.members.difference(&team.members) {
+            tx.delete(TEAM_MEMBERSHIPS, &key(account))?;
+            auth.revoke_all(tx, &team_place_name(org_id, &team.slug, account))?;
+        }
+        for repo_id in before.repos.keys().filter(|id| !team.repos.contains_key(*id)) {
+            tx.delete(TEAM_ROLES, &team_role_place(org_id, &team.slug, repo_id))?;
+        }
     }
-    for account in &team.members {
+    let is_new = |account: &&String| before.is_none_or(|before| !before.members.contains(*account));
+    for account in team.members.iter().filter(is_new) {
         tx.put(TEAM_MEMBERSHIPS, &key(account), &team.slug)?;
+    }
+    for (repo_id, role) in &team.repos {
+        tx.put(TEAM_ROLES, &team_role_place(org_id, &team.slug, repo_id), role)?;
     }
     Ok(tx.put(TEAMS, &format!("{org_id}/{}", team.slug), team)?)
 }
@@ -790,16 +811,14 @@ impl Run for SetTeam {
                 .ok_or_else(|| PlatformError::NotFound(format!("repository {name}")))?;
             repos.insert(id, *role);
         }
-        let before = load_team(cx.tx, &org.id, &self.slug)?.map(|t| t.members);
+        let before = load_team(cx.tx, &org.id, &self.slug)?;
         let team = Team {
             slug: self.slug.clone(),
             description: self.description.clone(),
             members: self.members.clone(),
             repos,
         };
-        let removed = before.unwrap_or_default();
-        let removed = removed.difference(&self.members).cloned().collect();
-        save_team(cx.service.auth(), cx.tx, &org.id, &team, &removed)?;
+        save_team(cx.service.auth(), cx.tx, &org.id, &team, before.as_ref())?;
         cx.emit("team.changed", json!({ "team": team.slug }))?;
         Ok(team)
     }
@@ -836,9 +855,10 @@ impl Run for DeleteTeam {
             .ok_or_else(|| PlatformError::NotFound(format!("team {}", self.slug)))?;
         let empty = Team {
             members: BTreeSet::new(),
+            repos: BTreeMap::new(),
             ..team.clone()
         };
-        save_team(cx.service.auth(), cx.tx, &org_id, &empty, &team.members)?;
+        save_team(cx.service.auth(), cx.tx, &org_id, &empty, Some(&team))?;
         cx.tx.delete(TEAMS, &format!("{org_id}/{}", self.slug))?;
         cx.emit("team.deleted", json!({ "team": self.slug }))?;
         Ok(team)

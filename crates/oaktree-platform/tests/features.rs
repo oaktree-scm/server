@@ -162,6 +162,38 @@ fn a_lease_keeps_others_out_until_it_ends() -> TestResult {
 }
 
 #[test]
+fn a_release_is_compared_with_the_last_one_of_the_same_part() -> TestResult {
+    let office = Office::open("write")?;
+    let release = |tag: &str, revision: &ObjectId, prerelease: bool| -> Any<String> {
+        let new = json!({ "tag": tag, "revision": revision, "prerelease": prerelease });
+        let notes = office.ask("release.create", new)?["notes"].as_str().unwrap_or_default().to_string();
+        office.ask("release.publish", json!({ "tag": tag }))?;
+        Ok(notes)
+    };
+    let latest = || -> Any<Value> { Ok(office.ask("release.get", json!({ "tag": "latest" }))?["tag"].clone()) };
+    assert!(latest().is_err(), "nothing was released yet");
+    release("web/v1", &office.base, false)?;
+    release("api/v1", &office.base, false)?;
+    let two = office.change(office.base, &[("a.txt", Some("two\n"))])?;
+    office.land(&office.ana, two)?;
+    let aside = office.change(office.base, &[("aside.txt", Some("x\n"))])?;
+    office.ask("ref.set", json!({ "name": "heads/aside", "target": office.base }))?;
+    office.ask("change.land", json!({ "branch": "aside", "changes": [aside] }))?;
+    release("web/v1.1", &aside, true)?;
+    assert_eq!(latest()?, "api/v1", "a prerelease or an older release was the latest");
+    let notes = release("web/v2", &two, false)?;
+    assert!(notes.contains("since web/v1"), "{notes}");
+    assert!(!notes.contains("web/v1.1") && !notes.contains("api/"), "{notes}");
+    assert_eq!(latest()?, "web/v2");
+    let first = release("v1", &two, false)?;
+    assert!(!first.contains("since"), "{first}");
+    office.ask("release.yank", json!({ "tag": "web/v2", "reason": "broken" }))?;
+    office.ask("release.yank", json!({ "tag": "v1", "reason": "broken" }))?;
+    assert_eq!(latest()?, "api/v1");
+    Ok(())
+}
+
+#[test]
 fn nobody_can_slow_a_repository_down_with_leases() -> TestResult {
     let office = Office::open("write")?;
     let files: Vec<String> = (0..1000).map(|n| format!("src/file{n}.rs")).collect();

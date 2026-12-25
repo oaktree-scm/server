@@ -9,6 +9,7 @@ use oaktree_storage::{LARGEST_PAGE, REFS, RefCasRequest, Transaction, parse_obje
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 const TAGS: &str = "tags/";
 const BRANCHES: &str = "heads/";
@@ -36,14 +37,35 @@ fn scan_refs(
         .collect()
 }
 
+pub fn protected_tips(
+    tx: &mut Transaction,
+    repo: &Repo,
+) -> Result<Vec<(String, ObjectId)>, PlatformError> {
+    let usual = format!("{BRANCHES}{}", repo.default_branch);
+    let mut others = BTreeMap::new();
+    for pattern in &repo.policy.protected_branches {
+        let fixed = pattern.split(['*', '?', '[', '{', '\\']).next().unwrap_or_default();
+        others.extend(all_refs(tx, &repo.id, &format!("{BRANCHES}{fixed}"))?);
+        if fixed.starts_with(BRANCHES) {
+            others.extend(all_refs(tx, &repo.id, fixed)?);
+        } else if BRANCHES.starts_with(fixed) {
+            others.extend(all_refs(tx, &repo.id, BRANCHES)?);
+        }
+    }
+    others.retain(|name, _| *name != usual && repo.is_protected(name));
+    let tip = tx.ref_target(&repo.id, &usual)?;
+    Ok(tip.map(|tip| (usual, tip)).into_iter().chain(others).collect())
+}
+
 pub fn all_refs(
     tx: &mut Transaction,
     repo_id: &str,
+    prefix: &str,
 ) -> Result<Vec<(String, ObjectId)>, PlatformError> {
     let mut all = Vec::new();
     loop {
         let after = all.last().map(|(name, _): &(String, ObjectId)| name.clone());
-        let page = scan_refs(tx, repo_id, "", after.as_deref(), LARGEST_PAGE)?;
+        let page = scan_refs(tx, repo_id, prefix, after.as_deref(), LARGEST_PAGE)?;
         let done = page.len() < LARGEST_PAGE;
         all.extend(page);
         if done {
@@ -170,14 +192,8 @@ fn is_on_protected<O>(
 where
     O: Operation<Scope = RepoRef>,
 {
-    let usual = format!("{BRANCHES}{}", repo.default_branch);
-    if let Some(tip) = cx.tx.ref_target(&repo.id, &usual)?
-        && cx.service.engine().is_ancestor(target, &tip)?
-    {
-        return Ok(true);
-    }
-    for (name, tip) in all_refs(cx.tx, &repo.id)? {
-        if repo.is_protected(&name) && cx.service.engine().is_ancestor(target, &tip)? {
+    for (_, tip) in protected_tips(cx.tx, repo)? {
+        if cx.service.engine().is_ancestor(target, &tip)? {
             return Ok(true);
         }
     }
