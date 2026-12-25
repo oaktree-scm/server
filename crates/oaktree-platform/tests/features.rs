@@ -162,6 +162,31 @@ fn a_lease_keeps_others_out_until_it_ends() -> TestResult {
 }
 
 #[test]
+fn a_lease_holds_its_folders_and_nothing_beside_them() -> TestResult {
+    let office = Office::open("write")?;
+    let take = json!({ "paths": ["src", "docs/deep/a.md"], "objective": "Alone", "exclusive": true });
+    office.ask("lease.take", take)?;
+    let cases: [(&[&str], bool); 6] = [
+        (&["src-old/a", "srcs"], true),
+        (&["src-old/b", "src/a", "srcs2"], false),
+        (&["docs/deep/b.md", "docs/a.md"], true),
+        (&["docs/deep/a.md"], false),
+        (&["docs/deep/a.md/below"], false),
+        (&["src"], false),
+    ];
+    for (paths, is_free) in cases {
+        let edits: Vec<(&str, Option<&str>)> = paths.iter().map(|path| (*path, Some("x\n"))).collect();
+        let change = office.change(office.base, &edits)?;
+        assert_eq!(office.land(&office.ben, change).is_ok(), is_free, "{paths:?}");
+        let ask = json!({ "paths": paths, "objective": "Beside" });
+        assert_eq!(office.world.call(&office.ben, "lease.take", at(ask)).is_ok(), is_free, "{paths:?}");
+    }
+    let above = json!({ "paths": ["docs"], "objective": "Above" });
+    assert!(office.world.call(&office.ben, "lease.take", at(above)).is_err());
+    Ok(())
+}
+
+#[test]
 fn a_release_is_compared_with_the_last_one_of_the_same_part() -> TestResult {
     let office = Office::open("write")?;
     let release = |tag: &str, revision: &ObjectId, prerelease: bool| -> Any<String> {
@@ -199,6 +224,15 @@ fn nobody_can_slow_a_repository_down_with_leases() -> TestResult {
     let files: Vec<String> = (0..1000).map(|n| format!("src/file{n}.rs")).collect();
     let long = json!({ "paths": files, "objective": "Everything" });
     assert_eq!(kind_of(office.ask("lease.take", long)), Some(ErrorKind::Invalid));
+    let short: Vec<String> = (0..101).map(|n| n.to_string()).collect();
+    let many = |count: usize| json!({ "paths": short[..count], "objective": "Numbers" });
+    assert_eq!(kind_of(office.ask("lease.take", many(101))), Some(ErrorKind::Invalid));
+    let held = office.ask("lease.take", many(100))?;
+    office.ask("lease.release", json!({ "id": held["id"] }))?;
+    let twice = json!({ "paths": ["src/a", "src", "docs", "src/a/b", "docs"], "objective": "Twice" });
+    let held = office.ask("lease.take", twice)?;
+    assert_eq!(held["paths"], json!(["docs", "src"]));
+    office.ask("lease.release", json!({ "id": held["id"] }))?;
     let wordy = json!({ "paths": ["src"], "objective": "x".repeat(3000) });
     assert_eq!(kind_of(office.ask("lease.take", wordy)), Some(ErrorKind::Invalid));
     let take = json!({ "paths": ["src"], "objective": "Look around", "ttl_seconds": 1800 });

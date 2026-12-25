@@ -607,6 +607,7 @@ impl PlatformService {
             repo_ns: &repo.id,
             target_ref: branch,
             expected_tip: batch.onto,
+            starts_at: None,
         };
         match self.landing().land_prepared(target, &steps) {
             Ok(_) => {

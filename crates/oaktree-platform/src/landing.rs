@@ -3,7 +3,7 @@ use crate::checks::{CheckState, require_passed};
 use crate::comment_only::only_comments_changed;
 use crate::directory::grant_on_repo;
 use crate::issues::close_referenced;
-use crate::leases::blocking_lease;
+use crate::leases::{Places, blocking_lease};
 use crate::merge_queue::left_by_landing;
 use crate::objects::{add_to_pool, admit, is_vouched, vouch};
 use crate::operation::{Cx, Page, Run, emit_event, list_page};
@@ -285,6 +285,24 @@ struct Approvals {
     people: BTreeSet<String>,
 }
 
+pub fn require_signed_line(
+    engine: &DerivationEngine,
+    tx: &mut Transaction,
+    repo: &Repo,
+    head: &ObjectId,
+    held: Option<ObjectId>,
+) -> Result<(), PlatformError> {
+    if !repo.policy.signed_changes {
+        return Ok(());
+    }
+    let usual = tx.ref_target(&repo.id, &branch_ref(&repo.default_branch)?)?;
+    let known: Vec<ObjectId> = usual.into_iter().chain(held).collect();
+    for id in engine.ahead_of(head, &known)? {
+        require_signature(&engine.cas().get_changeset(&id)?, true)?;
+    }
+    Ok(())
+}
+
 impl PlatformService {
     pub fn examine(
         &self,
@@ -321,7 +339,7 @@ impl PlatformService {
                     if !repo.is_protected(&landing.target_ref) && is_vouched(tx, &repo.id, &base)? =>
                 {
                     if tip.is_none() {
-                        self.require_signed_line(tx, &repo, &base, None)?;
+                        require_signed_line(self.engine(), tx, &repo, &base, None)?;
                     }
                     Some(base)
                 }
@@ -337,28 +355,21 @@ impl PlatformService {
         })
     }
 
-    pub fn require_signed_line(
-        &self,
-        tx: &mut Transaction,
-        repo: &Repo,
-        head: &ObjectId,
-        held: Option<ObjectId>,
-    ) -> Result<(), PlatformError> {
-        if !repo.policy.signed_changes {
-            return Ok(());
-        }
-        let usual = tx.ref_target(&repo.id, &branch_ref(&repo.default_branch)?)?;
-        let known: Vec<ObjectId> = usual.into_iter().chain(held).collect();
-        for id in self.engine().ahead_of(head, &known)? {
-            require_signature(&self.cas().get_changeset(&id)?, true)?;
-        }
-        Ok(())
-    }
-
     pub fn land(
         &self,
         caller: &Caller,
         landing: &StackLanding,
+        now_ns: i64,
+    ) -> Result<LandReport, PlatformError> {
+        let examination = self.examine(caller, landing, now_ns)?;
+        self.land_examined(caller, landing, examination, now_ns)
+    }
+
+    pub fn land_examined(
+        &self,
+        caller: &Caller,
+        landing: &StackLanding,
+        examination: Examination,
         now_ns: i64,
     ) -> Result<LandReport, PlatformError> {
         let Examined {
@@ -367,7 +378,7 @@ impl PlatformService {
             touched,
             stack,
             starts_at,
-        } = match self.examine(caller, landing, now_ns)? {
+        } = match examination {
             Examination::Fine(examined) => *examined,
             Examination::AlreadyLanded(changes) => {
                 return Ok(LandReport::AlreadyLanded { changes });
@@ -456,6 +467,12 @@ impl PlatformService {
                 }
                 for changeset in &landing.stack {
                     require_signature(changeset, repo.policy.signed_changes)?;
+                }
+                if let Some(base) = &landed.starts_at {
+                    if repo.is_protected(&landing.target_ref) || !is_vouched(tx, &repo.id, base)? {
+                        return Err(blocked("the branch was removed or protected meanwhile; try again"));
+                    }
+                    require_signed_line(&engine, tx, &repo, base, None)?;
                 }
                 Rules {
                     permit: &permit,
@@ -784,7 +801,7 @@ impl Rules<'_> {
         tx: &mut Transaction,
         touched: &BTreeSet<RepoPath>,
     ) -> Result<(), PlatformError> {
-        let paths: Vec<RepoPath> = touched.iter().cloned().collect();
+        let paths = Places::new(touched);
         let actor = self.permit.actor();
         match blocking_lease(tx, &self.repo.id, actor, &paths, self.now_ns)? {
             Some(lease) => Err(PlatformError::Conflict(format!(

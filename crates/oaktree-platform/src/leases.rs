@@ -6,12 +6,14 @@ use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 const LEASES: &str = "repo.leases";
 const LONGEST: Ttl = Ttl::hours(8);
 const LONGEST_OBJECTIVE: usize = 2000;
 const LARGEST_LEASE: usize = 8 * 1024;
+const MOST_PATHS: usize = 100;
 const MOST_LEASES: usize = 5000;
 const MOST_FOR_ONE: usize = 1000;
 const NS_PER_MINUTE: i64 = 60_000_000_000;
@@ -54,11 +56,11 @@ pub fn blocking_lease(
     tx: &mut Transaction,
     repo_id: &str,
     actor: &str,
-    paths: &[RepoPath],
+    paths: &Places<'_>,
     now_ns: i64,
 ) -> Result<Option<Lease>, PlatformError> {
     find_active(tx, repo_id, now_ns, |lease| {
-        lease.exclusive && lease.holder != actor && cones_overlap(&lease.paths, paths)
+        lease.exclusive && lease.holder != actor && paths.meet(&lease.paths)
     })
 }
 
@@ -89,13 +91,20 @@ impl Run for TakeLease {
         cx.permit.check_writable(&self.paths)?;
         let repo_id = cx.target().id.clone();
         let (actor, sponsor) = (cx.actor().to_string(), cx.permit.sponsor());
+        let paths = outermost(&self.paths);
+        if paths.len() > MOST_PATHS {
+            return Err(PlatformError::Validation(format!(
+                "a lease can name {MOST_PATHS} paths; name folders instead of their files"
+            )));
+        }
+        let wanted = Places::new(&paths);
         let (mut all, mut for_one) = (0, 0);
         let clash = find_active(cx.tx, &repo_id, cx.now_ns, |held| {
             all += 1;
             for_one += usize::from(held.sponsor == sponsor);
             held.holder != actor
                 && (held.exclusive || self.exclusive)
-                && cones_overlap(&held.paths, &self.paths)
+                && wanted.meet(&held.paths)
         })?;
         if let Some(held) = clash {
             let minutes = (held.expires_at_ns - cx.now_ns).div_euclid(NS_PER_MINUTE) + 1;
@@ -114,7 +123,7 @@ impl Run for TakeLease {
             id: random_id()?,
             holder: actor,
             sponsor,
-            paths: self.paths.clone(),
+            paths: paths.clone(),
             exclusive: self.exclusive,
             objective: self.objective.clone(),
             taken_at_ns: cx.now_ns,
@@ -211,10 +220,33 @@ impl Run for ListLeases {
     }
 }
 
-fn cones_overlap(left: &[RepoPath], right: &[RepoPath]) -> bool {
-    left.is_empty()
-        || right.is_empty()
-        || left
-            .iter()
-            .any(|a| right.iter().any(|b| a.matches_prefix(b) || b.matches_prefix(a)))
+fn outermost(paths: &[RepoPath]) -> Vec<RepoPath> {
+    let all: BTreeSet<&RepoPath> = paths.iter().collect();
+    let places = Places::new(paths);
+    all.into_iter().filter(|path| !places.hold_a_folder_of(path)).cloned().collect()
+}
+
+pub struct Places<'a>(BTreeSet<&'a str>);
+
+impl<'a> Places<'a> {
+    pub fn new(paths: impl IntoIterator<Item = &'a RepoPath>) -> Self {
+        Self(paths.into_iter().map(RepoPath::as_str).collect())
+    }
+
+    fn hold_a_folder_of(&self, path: &RepoPath) -> bool {
+        let path = path.as_str();
+        path.match_indices('/').any(|(end, _)| self.0.contains(&path[..end]))
+    }
+
+    fn meet(&self, paths: &[RepoPath]) -> bool {
+        let holds_something_in = |path: &RepoPath| {
+            let folder = format!("{path}/");
+            self.0.range(folder.as_str()..).next().is_some_and(|next| next.starts_with(&folder))
+        };
+        self.0.is_empty()
+            || paths.is_empty()
+            || paths.iter().any(|path| {
+                self.0.contains(path.as_str()) || self.hold_a_folder_of(path) || holds_something_in(path)
+            })
+    }
 }

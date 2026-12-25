@@ -1,3 +1,4 @@
+use crate::landing::require_signed_line;
 use crate::objects::{admitted_with_prefix, require_admitted};
 use crate::operation::{Cx, Operation, Page, Run};
 use crate::repos::{Repo, require_repo};
@@ -248,7 +249,7 @@ impl Run for SetRef {
             && !is_tag
             && !self.may_force(cx)
         {
-            cx.service.require_signed_line(cx.tx, &repo, target, held)?;
+            require_signed_line(cx.service.engine(), cx.tx, &repo, target, held)?;
         }
         let actor = cx.actor().to_string();
         cx.tx.move_ref(RefCasRequest {

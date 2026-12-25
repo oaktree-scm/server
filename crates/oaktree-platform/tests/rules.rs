@@ -3,6 +3,7 @@ mod support;
 use oaktree_core::Changeset;
 use oaktree_crypto::{HybridKeypair, ObjectId};
 use oaktree_platform::ErrorKind;
+use oaktree_platform::landing::{StackLanding, Via};
 use oaktree_platform::operation::Options;
 use oaktree_storage::ObjectKind;
 use serde_json::{Value, json};
@@ -518,6 +519,7 @@ fn unsigned_changes_stay_off_every_branch_once_signatures_are_demanded() -> Test
     demand(false)?;
     let merged = ask("change.merge", json!({ "from": unsigned, "into": "main", "land": true }))?;
     assert_eq!(merged["status"], json!("created"));
+    assert_eq!(merged["landing"]["status"], json!("landed"), "{merged}");
     Ok(())
 }
 
@@ -558,6 +560,57 @@ fn only_changes_signed_by_their_author_land() -> TestResult {
             }
         }
         assert_eq!(land(unsigned, false).is_ok(), !signed_changes);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_branch_never_starts_from_what_the_rules_refuse_whatever_changes_meanwhile() -> TestResult {
+    let (world, ana, _) = shared()?;
+    let ask = |name: &str, input: Value| world.call(&ana, name, at(input));
+    let rule = |policy: Value| ask("repo.set_policy", json!({ "policy": policy }));
+    let base = world.change(&ana, "ana", "app", None, &[("a", Some("1\n"))])?;
+    ask("change.land", json!({ "branch": "main", "changes": [base] }))?;
+    let made = world.change(&ana, "ana", "app", [base], &[("b", Some("2\n"))])?;
+    let mut made = world.service.cas().get_changeset(&made)?;
+    made.signature = None;
+    let unsigned = made.changeset_id();
+    world.upload(&ana, "ana", "app", vec![(ObjectKind::Changeset, made.encode_canonical())])?;
+    rule(json!({ "signed_changes": false }))?;
+    ask("review.create", json!({ "title": "B", "branch": "main", "changes": [unsigned] }))?;
+    let signed = world.change(&ana, "ana", "app", [unsigned], &[("c", Some("3\n"))])?;
+    let stack = vec![world.service.cas().get_changeset(&signed)?];
+    let land = |branch: &str, meanwhile: &dyn Fn() -> Any<Value>| -> Any<Option<ErrorKind>> {
+        let landing = StackLanding {
+            org: "ana".to_string(),
+            repo: "app".to_string(),
+            target_ref: format!("heads/{branch}"),
+            stack: stack.clone(),
+            submitted_by: "ana".to_string(),
+            via: Via::Request,
+            review: None,
+            dry_run: false,
+        };
+        let examined = world.service.examine(&ana.caller, &landing, world.now())?;
+        meanwhile()?;
+        Ok(kind_of(world.service.land_examined(&ana.caller, &landing, examined, world.now())))
+    };
+    let exists = |branch: &str| -> Any<bool> {
+        let all = ask("ref.list", json!({ "prefix": format!("heads/{branch}") }))?;
+        Ok(all["items"].as_array().is_some_and(|items| !items.is_empty()))
+    };
+
+    assert_eq!(land("fine", &|| Ok(Value::Null))?, None);
+    assert!(exists("fine")?);
+    assert_eq!(land("signed", &|| Ok(rule(json!({ "signed_changes": true }))?))?, Some(ErrorKind::Forbidden));
+    ask("ref.set", json!({ "name": "heads/removed", "target": base }))?;
+    let remove = || Ok(ask("ref.set", json!({ "name": "heads/removed", "target": null, "expected": base }))?);
+    assert_eq!(land("removed", &remove)?, Some(ErrorKind::Forbidden));
+    rule(json!({ "signed_changes": false }))?;
+    let protect = || Ok(rule(json!({ "protected_branches": ["protected"] }))?);
+    assert_eq!(land("protected", &protect)?, Some(ErrorKind::Forbidden));
+    for branch in ["signed", "removed", "protected"] {
+        assert!(!exists(branch)?, "{branch} was made");
     }
     Ok(())
 }
