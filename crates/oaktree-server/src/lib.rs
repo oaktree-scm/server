@@ -18,6 +18,7 @@ pub mod metrics;
 pub mod node;
 pub mod objects;
 pub mod oci;
+pub mod program;
 pub mod raw_files;
 pub mod routes;
 pub mod seats;
