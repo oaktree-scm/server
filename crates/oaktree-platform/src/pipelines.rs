@@ -737,9 +737,9 @@ impl PlatformService {
         version: &ReviewVersion<'_>,
     ) -> Result<Vec<PipelineRun>, PlatformError> {
         let repo = version.repo;
-        let tree = crate::objects::tree_of(tx, self, &version.head)?;
+        let tree = self.engine().derive_tree_manifest(&version.head)?;
         let before = match version.base {
-            Some(base) => Some(crate::objects::tree_of(tx, self, base)?),
+            Some(base) => Some(self.engine().derive_tree_manifest(base)?),
             None => None,
         };
         let trusted = is_vouched(tx, &repo.id, &version.head)?;
@@ -747,7 +747,7 @@ impl PlatformService {
             Some(tree)
         } else {
             match tx.ref_target(&repo.id, version.branch)? {
-                Some(tip) => Some(crate::objects::tree_of(tx, self, &tip)?),
+                Some(tip) => Some(self.engine().derive_tree_manifest(&tip)?),
                 None => None,
             }
         };

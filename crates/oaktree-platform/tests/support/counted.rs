@@ -1,7 +1,8 @@
+use oaktree_storage::placement::{SHARED, Shards};
 use oaktree_storage::{
     Commit, Committed, Guard, MetaStore, RecordPage, Snapshot, StorageError, Versioned,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
 
@@ -13,19 +14,39 @@ pub struct Reads(Arc<Mutex<ByKind>>);
 #[derive(Debug, Clone, Default)]
 pub struct Kept {
     pub commits: usize,
+    pub most_shards: usize,
     pub bytes: usize,
     pub records: ByKind,
+}
+
+fn shards_of(commit: &Commit) -> usize {
+    let Ok(all) = Shards::new(4096) else {
+        return usize::MAX;
+    };
+    let streams = commit.appends.iter().map(|append| &append.stream);
+    let written = commit.writes.keys().chain(streams).chain(commit.adds.keys());
+    let guarded = commit.guards.iter().filter_map(|guard| match guard {
+        Guard::Record { key, .. } => Some(all.of_key(key)),
+        Guard::Range { prefix, .. } => all.of_prefix(prefix),
+    });
+    written
+        .map(|key| all.of_key(key))
+        .chain(guarded.filter(|shard| *shard != SHARED))
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 #[derive(Clone, Default)]
 pub struct Writes(Arc<Mutex<Kept>>);
 
 impl Writes {
-    fn add(&self, commit: &Commit) {
+    fn add(&self, commit: &Commit, shards: usize) {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         kept.commits += 1;
+        kept.most_shards = kept.most_shards.max(shards);
         kept.bytes += commit.size();
-        let records = commit.writes.keys().chain(commit.appends.iter().map(|append| &append.stream));
+        let streams = commit.appends.iter().map(|append| &append.stream);
+        let records = commit.writes.keys().chain(streams).chain(commit.adds.keys());
         for key in records {
             let kind = key.split('\0').next().unwrap_or_default().to_string();
             *kept.records.entry(kind).or_default() += 1;
@@ -123,7 +144,7 @@ impl MetaStore for Counted {
     }
 
     fn commit(&self, commit: Commit) -> Result<Committed, StorageError> {
-        self.writes.add(&commit);
+        self.writes.add(&commit, shards_of(&commit));
         self.store.commit(commit)
     }
 
@@ -148,7 +169,7 @@ impl MetaStore for Counted {
             writes: facts,
             ..Commit::default()
         };
-        self.writes.add(&commit);
+        self.writes.add(&commit, 1);
         self.store.commit_facts(commit.writes)
     }
 

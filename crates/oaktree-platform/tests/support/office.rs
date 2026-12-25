@@ -1,6 +1,6 @@
 use super::{Any, Person, World};
 use oaktree_crypto::ObjectId;
-use oaktree_platform::PlatformError;
+use oaktree_platform::{PlatformError, Settings};
 use serde_json::{Value, json};
 
 pub struct Office {
@@ -28,7 +28,11 @@ pub fn names<'a>(list: &'a Value, field: &str) -> Vec<&'a str> {
 
 impl Office {
     pub fn open(role: &str) -> Any<Self> {
-        let world = World::new()?;
+        Self::with(role, Settings::default())
+    }
+
+    pub fn with(role: &str, settings: Settings) -> Any<Self> {
+        let world = World::with(settings)?;
         let (ana, ben) = (world.person("ana")?, world.person("ben")?);
         world.call(&ana, "org.create", json!({ "slug": "acme" }))?;
         world.call(&ana, "repo.create", json!({ "org": "acme", "name": "app" }))?;

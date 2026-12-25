@@ -198,17 +198,6 @@ fn check_blob_is_whole(
     Ok(())
 }
 
-pub fn tree_of(
-    tx: &mut Transaction,
-    service: &PlatformService,
-    changeset: &ObjectId,
-) -> Result<ObjectId, PlatformError> {
-    match tx.derived(DerivedSlot::TreeManifest, changeset, "")? {
-        Some(tree) => Ok(tree),
-        None => Ok(service.engine().derive_tree_manifest(changeset)?),
-    }
-}
-
 pub struct Item {
     pub id: ObjectId,
     pub path: Option<RepoPath>,
@@ -231,8 +220,8 @@ pub struct Fetched {
     pub handled: usize,
 }
 
-pub fn uploaded_to(tx: &mut Transaction, repo_id: &str) -> Result<u64, PlatformError> {
-    Ok(tx.get(STORED, repo_id)?.unwrap_or(0))
+pub fn uploaded_to(tx: &Transaction, repo_id: &str) -> Result<u64, PlatformError> {
+    Ok(tx.total(STORED, repo_id)?)
 }
 
 impl PlatformService {
@@ -348,6 +337,7 @@ impl PlatformService {
     ) -> Result<(), PlatformError> {
         let mut stager = TreeStager::new(self.cas());
         let mut trees: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
+        let mut records = Vec::with_capacity(stack.len());
         for changeset in stack {
             let base = match changeset.parents.first() {
                 Some(parent) => Some(match trees.get(parent) {
@@ -358,10 +348,13 @@ impl PlatformService {
             };
             let tree = stager.apply(base, &changeset.mutations)?;
             let id = changeset.changeset_id();
-            tx.put_derived(DerivedSlot::TreeManifest, &id, "", &tree)?;
+            if self.engine().known_tree(&id)? != Some(tree) {
+                records.push((DerivedSlot::TreeManifest, id, String::new(), tree));
+            }
             trees.insert(id, tree);
         }
         let nodes = self.cas().put_batch(&stager.take_pending())?;
+        self.catalog().put_derived_batch(&records)?;
         add_to_pool(tx, repo_id, &nodes, now_ns)?;
         admit(tx, repo_id, stack.iter().map(Changeset::changeset_id))
     }
@@ -442,7 +435,7 @@ impl PlatformService {
                 repo.name
             )));
         }
-        Ok(tx.put(STORED, &repo.id, &total)?)
+        Ok(tx.add(STORED, &repo.id, bytes)?)
     }
 
     pub fn missing_objects<A: Action>(

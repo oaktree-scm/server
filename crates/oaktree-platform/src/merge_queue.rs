@@ -469,9 +469,6 @@ impl PlatformService {
                 return Ok(());
             };
             let (head, tree) = (last.stack.head, last.stack.tree);
-            for (slot, change, subkey, derived) in &prepared.records {
-                tx.put_derived(*slot, change, subkey, derived)?;
-            }
             add_to_pool(tx, &repo.id, &prepared.objects, now_ns)?;
             let landed = || {
                 members

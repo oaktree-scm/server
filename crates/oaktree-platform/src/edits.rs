@@ -1,5 +1,5 @@
 use crate::landing::{LandReport, StackLanding, Via};
-use crate::objects::{add_to_pool, tree_of, vouch_for_stack};
+use crate::objects::{add_to_pool, vouch_for_stack};
 use crate::operation::{Cx, Operation, Run};
 use crate::refs::resolve;
 use crate::repos::{Repo, branch_ref, require_repo};
@@ -351,7 +351,7 @@ impl Run for CommitFiles {
             None => base.tip,
         };
         let tree = match &parent {
-            Some(parent) => Some(tree_of(cx.tx, cx.service, parent)?),
+            Some(parent) => Some(cx.service.engine().derive_tree_manifest(parent)?),
             None => None,
         };
         let mutations = self.mutations(cx, tree.as_ref())?;
@@ -472,11 +472,11 @@ impl Run for PickChange {
         let picked = resolve(cx.tx, &repo.id, &self.change)?;
         let changeset = cx.service.cas().get_changeset(&picked)?;
         let before = match changeset.parents.first() {
-            Some(parent) => Some(tree_of(cx.tx, cx.service, parent)?),
+            Some(parent) => Some(cx.service.engine().derive_tree_manifest(parent)?),
             None => None,
         };
-        let theirs = tree_of(cx.tx, cx.service, &picked)?;
-        let ours = tree_of(cx.tx, cx.service, &tip)?;
+        let theirs = cx.service.engine().derive_tree_manifest(&picked)?;
+        let ours = cx.service.engine().derive_tree_manifest(&tip)?;
         let mut stager = TreeStager::new(cx.service.cas());
         let outcome =
             ThreeWayMerger::merge_trees(&mut stager, before.as_ref(), &ours, &theirs, None)?;

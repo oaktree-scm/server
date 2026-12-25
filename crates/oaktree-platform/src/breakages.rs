@@ -3,7 +3,7 @@ use crate::checks::CheckState;
 use crate::edits::{Undone, undo};
 use crate::issues::{next_number, numbered};
 use crate::landing::{LandReport, StackLanding, Via};
-use crate::objects::{require_admitted, tree_of};
+use crate::objects::require_admitted;
 use crate::operation::{Cx, Page, Run, emit_as, list_page};
 use crate::orgs::require_org;
 use crate::pipeline_spec::{ProjectFile, Trigger};
@@ -357,7 +357,7 @@ impl PlatformService {
         change: ObjectId,
         now_ns: i64,
     ) -> Result<(), PlatformError> {
-        let tree = tree_of(tx, self, &change)?;
+        let tree = self.engine().derive_tree_manifest(&change)?;
         let pipelines = match ProjectFile::load(self.cas(), Some(&tree)) {
             Ok(file) => file.pipelines,
             Err(PlatformError::Validation(_)) => Default::default(),
@@ -544,7 +544,7 @@ impl Run for FindBreakage {
                 bad.short_hex()
             )));
         }
-        let tree = tree_of(cx.tx, cx.service, &bad)?;
+        let tree = cx.service.engine().derive_tree_manifest(&bad)?;
         let file = ProjectFile::load(cx.service.cas(), Some(&tree))?;
         if !file.pipelines.contains_key(&self.pipeline) {
             return Err(PlatformError::NotFound(format!("pipeline '{}'", self.pipeline)));
