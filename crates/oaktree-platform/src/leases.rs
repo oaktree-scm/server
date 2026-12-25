@@ -1,14 +1,20 @@
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::{PlatformError, operation};
 use oaktree_auth::{Permissions, Ttl, random_id};
-use oaktree_core::RepoPath;
+use oaktree_core::{RepoPath, validate_clean_text};
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::ops::ControlFlow;
 
 const LEASES: &str = "repo.leases";
 const LONGEST: Ttl = Ttl::hours(8);
+const LONGEST_OBJECTIVE: usize = 2000;
+const LARGEST_LEASE: usize = 8 * 1024;
+const MOST_LEASES: usize = 5000;
+const MOST_FOR_ONE: usize = 1000;
+const NS_PER_MINUTE: i64 = 60_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Lease {
@@ -22,21 +28,26 @@ pub struct Lease {
     pub expires_at_ns: i64,
 }
 
-fn active_leases(
+fn find_active(
     tx: &mut Transaction,
     repo_id: &str,
     now_ns: i64,
-) -> Result<Vec<Lease>, PlatformError> {
-    let all: Vec<(String, Lease)> = tx.list(LEASES, &format!("{repo_id}/"), None, usize::MAX)?;
-    let mut active = Vec::with_capacity(all.len());
-    for (key, lease) in all {
-        if lease.expires_at_ns > now_ns {
-            active.push(lease);
-        } else {
-            tx.delete(LEASES, &key)?;
+    mut wanted: impl FnMut(&Lease) -> bool,
+) -> Result<Option<Lease>, PlatformError> {
+    let (mut found, mut ended) = (None, Vec::new());
+    tx.each(LEASES, &format!("{repo_id}/"), None, usize::MAX, |key, lease: Lease, _| {
+        if lease.expires_at_ns <= now_ns {
+            ended.push(key);
+        } else if wanted(&lease) {
+            found = Some(lease);
+            return ControlFlow::Break(());
         }
+        ControlFlow::Continue(())
+    })?;
+    for key in ended {
+        tx.delete(LEASES, &key)?;
     }
-    Ok(active)
+    Ok(found)
 }
 
 pub fn blocking_lease(
@@ -46,9 +57,9 @@ pub fn blocking_lease(
     paths: &[RepoPath],
     now_ns: i64,
 ) -> Result<Option<Lease>, PlatformError> {
-    Ok(active_leases(tx, repo_id, now_ns)?.into_iter().find(|lease| {
+    find_active(tx, repo_id, now_ns, |lease| {
         lease.exclusive && lease.holder != actor && cones_overlap(&lease.paths, paths)
-    }))
+    })
 }
 
 operation! {
@@ -74,30 +85,46 @@ impl Run for TakeLease {
         if self.paths.is_empty() {
             return Err(PlatformError::Validation("name at least one path".to_string()));
         }
+        validate_clean_text(&self.objective, LONGEST_OBJECTIVE)?;
         cx.permit.check_writable(&self.paths)?;
         let repo_id = cx.target().id.clone();
-        let actor = cx.actor().to_string();
-        let clash = active_leases(cx.tx, &repo_id, cx.now_ns)?.into_iter().find(|held| {
+        let (actor, sponsor) = (cx.actor().to_string(), cx.permit.sponsor());
+        let (mut all, mut for_one) = (0, 0);
+        let clash = find_active(cx.tx, &repo_id, cx.now_ns, |held| {
+            all += 1;
+            for_one += usize::from(held.sponsor == sponsor);
             held.holder != actor
                 && (held.exclusive || self.exclusive)
                 && cones_overlap(&held.paths, &self.paths)
-        });
+        })?;
         if let Some(held) = clash {
+            let minutes = (held.expires_at_ns - cx.now_ns).div_euclid(NS_PER_MINUTE) + 1;
             return Err(PlatformError::Conflict(format!(
-                "'{}' is working there until {} on: {}",
-                held.holder, held.expires_at_ns, held.objective
+                "'{}' is working there for up to {minutes} more minutes on: {}",
+                held.holder, held.objective
+            )));
+        }
+        if for_one >= MOST_FOR_ONE || all >= MOST_LEASES {
+            return Err(PlatformError::Conflict(format!(
+                "a repository can have {MOST_LEASES} leases at once, and {MOST_FOR_ONE} for one account; \
+                 release some first"
             )));
         }
         let lease = Lease {
             id: random_id()?,
             holder: actor,
-            sponsor: cx.permit.sponsor(),
+            sponsor,
             paths: self.paths.clone(),
             exclusive: self.exclusive,
             objective: self.objective.clone(),
             taken_at_ns: cx.now_ns,
             expires_at_ns: self.ttl_seconds.min(LONGEST).after(cx.now_ns),
         };
+        if serde_json::to_vec(&lease)?.len() > LARGEST_LEASE {
+            return Err(PlatformError::Validation(
+                "that is too much for one lease; name folders instead of their files".to_string(),
+            ));
+        }
         cx.tx.put(LEASES, &format!("{repo_id}/{}", lease.id), &lease)?;
         cx.emit("lease.taken", json!({ "lease": lease }))?;
         Ok(lease)

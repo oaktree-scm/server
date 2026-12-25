@@ -140,7 +140,7 @@ fn a_lease_keeps_others_out_until_it_ends() -> TestResult {
     office.land(&office.ben, elsewhere)?;
     let clash = world.call(&office.ben, "lease.take", at(json!({ "paths": ["src/a.rs"], "objective": "Fix" })));
     let said = clash.err().map(|error| error.to_string()).unwrap_or_default();
-    assert!(said.contains("Rewrite the parser"), "{said}");
+    assert!(said.contains("up to 10 more minutes on: Rewrite the parser"), "{said}");
     let place = json!({ "id": lease["id"], "ttl_seconds": 1200 });
     assert!(world.call(&office.ben, "lease.renew", at(place.clone())).is_err());
     assert!(world.call(&office.ben, "lease.release", at(json!({ "id": lease["id"] }))).is_err());
@@ -158,6 +158,30 @@ fn a_lease_keeps_others_out_until_it_ends() -> TestResult {
     assert_eq!(kind_of(office.ask("lease.renew", late)), Some(ErrorKind::NotFound));
     let again = office.change(office.base, &[("src/b.rs", Some("x\n"))])?;
     office.land(&office.ben, again)?;
+    Ok(())
+}
+
+#[test]
+fn nobody_can_slow_a_repository_down_with_leases() -> TestResult {
+    let office = Office::open("write")?;
+    let files: Vec<String> = (0..1000).map(|n| format!("src/file{n}.rs")).collect();
+    let long = json!({ "paths": files, "objective": "Everything" });
+    assert_eq!(kind_of(office.ask("lease.take", long)), Some(ErrorKind::Invalid));
+    let wordy = json!({ "paths": ["src"], "objective": "x".repeat(3000) });
+    assert_eq!(kind_of(office.ask("lease.take", wordy)), Some(ErrorKind::Invalid));
+    let take = json!({ "paths": ["src"], "objective": "Look around", "ttl_seconds": 1800 });
+    let mut taken = 0;
+    let refused = loop {
+        match office.ask("lease.take", take.clone()) {
+            Ok(_) => taken += 1,
+            refused => break kind_of(refused),
+        }
+        assert!(taken < 5000, "one account took every lease");
+    };
+    assert_eq!((taken, refused), (1000, Some(ErrorKind::Conflict)));
+    office.world.call(&office.ben, "lease.take", at(take.clone()))?;
+    office.world.advance(1800);
+    office.ask("lease.take", take)?;
     Ok(())
 }
 
