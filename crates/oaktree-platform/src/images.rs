@@ -1,6 +1,6 @@
+use crate::{PlatformError, PlatformService};
 use crate::operation::{Cx, Page, Run, emit_event, list_page};
 use crate::repos::require_repo;
-use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{
     Action, Caller, Permit, ReadArtifacts, RepoName, RepoRef, Ttl, WriteArtifacts, random_id,
 };
@@ -9,6 +9,7 @@ use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+pub use oaktree_api::images::*;
 
 const BLOBS: &str = "repo.image_blobs";
 const MANIFESTS: &str = "repo.image_manifests";
@@ -22,7 +23,6 @@ const MOST_PARTS: usize = 100_000;
 const PARTS_AT_ONCE: usize = 32;
 const LONGEST_TYPE: usize = 255;
 const LARGEST_ANNOTATIONS: usize = 16 * 1024;
-pub const DEFAULT_IMAGE: &str = "main";
 pub const INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const DOCKER_INDEX: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 const IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -48,26 +48,6 @@ struct Upload {
     parts: Vec<ObjectId>,
     size: u64,
     expires_at_ns: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct ImageManifest {
-    pub digest: String,
-    pub media_type: String,
-    pub artifact_type: Option<String>,
-    pub size: u64,
-    pub blob: ObjectId,
-    pub subject: Option<String>,
-    pub pushed_by: String,
-    pub pushed_at_ns: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct ImageTag {
-    pub tag: String,
-    pub digest: String,
-    pub moved_by: String,
-    pub moved_at_ns: i64,
 }
 
 #[derive(Deserialize)]
@@ -571,28 +551,6 @@ impl PlatformService {
     }
 }
 
-fn main_image() -> String {
-    DEFAULT_IMAGE.to_string()
-}
-
-operation! {
-    "image.list" Get "/v1/repos/{org}/{repo}/images" "List image tags and what they point to"
-    struct ListImages {
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadArtifacts => Page<TaggedImage>
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TaggedImage {
-    pub image: String,
-    #[serde(flatten)]
-    pub tag: ImageTag,
-}
-
 impl Run for ListImages {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<TaggedImage>, PlatformError> {
         let prefix = format!("{}/", cx.target().id);
@@ -608,37 +566,12 @@ impl Run for ListImages {
     }
 }
 
-operation! {
-    "image.manifests" Get "/v1/repos/{org}/{repo}/image-manifests"
-    "List every version of an image, tagged or not"
-    struct ListImageManifests {
-        #[serde(default = "main_image")]
-        image: String,
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadArtifacts => Page<ImageManifest>
-}
-
 impl Run for ListImageManifests {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<ImageManifest>, PlatformError> {
         check_image(&self.image)?;
         let prefix = image_place(&cx.target().id, &self.image, "");
         list_page(cx.tx, MANIFESTS, &prefix, self.after.as_deref(), self.limit, |_| true)
     }
-}
-
-operation! {
-    "image.delete" Delete "/v1/repos/{org}/{repo}/image-manifests/{reference}"
-    "Delete an image tag, or a version by its digest"
-    struct DeleteImage {
-        reference: String,
-        #[serde(default = "main_image")]
-        image: String,
-    }
-    repo WriteArtifacts => ()
 }
 
 impl Run for DeleteImage {

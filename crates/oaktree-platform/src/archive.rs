@@ -1,23 +1,22 @@
+use crate::{PlatformError, PlatformService};
 use crate::breakages::REPAIR_ORDERS;
 use crate::directory::validate_slug;
-use crate::merge_queue::{QUEUE_ENTRIES, QUEUES};
+use crate::merge_queue::{QUEUES, QUEUE_ENTRIES};
 use crate::objects::{ADMITTED, KEPT, POOL, PROOFS, VOUCHED, require_full_view};
 use crate::operation::emit_event;
 use crate::pipelines::EVERY_LANE;
 use crate::repos::{Repo, adopt_repo, load_repo, require_repo};
-use crate::{PlatformError, PlatformService};
-use oaktree_auth::{
-    AdminRepo, Caller, OrgName, OrgRef, RepoName, RepoRef, audit_permit, random_id,
-};
-use oaktree_crypto::{ContentHasher, HybridPublicKey, HybridSignature, ObjectId};
+use oaktree_auth::{AdminRepo, Caller, OrgName, OrgRef, RepoName, RepoRef, audit_permit, random_id};
+use oaktree_crypto::{ContentHasher, HybridSignature, ObjectId};
 use oaktree_storage::{
     EVENTS, OPLOG, ObjectKind, RawCasWireFrame, Snapshot, StorageError, counter_key,
 };
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+pub use oaktree_api::archive::*;
 
 const FORMAT: u32 = 1;
 const SIGNATURE_DOMAIN: &[u8] = b"oaktree.archive.v1";
@@ -36,11 +35,11 @@ const LEFT_OUT: [&str; 9] = [
     "repo.leases",
     OPLOG,
 ];
+
 const STREAMS: [&str; 2] = [OPLOG, EVENTS];
 const PAGE: usize = 1000;
 const BATCH_BYTES: usize = 8 << 20;
 const LARGEST_FRAME: u32 = 256 << 20;
-
 const HEAD: u8 = b'H';
 const RECORD: u8 = b'R';
 const ENTRY: u8 = b'S';
@@ -521,12 +520,6 @@ impl PlatformService {
         }
         Ok(erased)
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct TrustedServer {
-    pub name: String,
-    pub public_key: HybridPublicKey,
 }
 
 pub fn trust_server(

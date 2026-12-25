@@ -1,3 +1,4 @@
+use crate::{PlatformError, PlatformService};
 use crate::branch_work::{BranchWork, ask, may_pass};
 use crate::checks::CheckState;
 use crate::edits::{Undone, undo};
@@ -6,18 +7,17 @@ use crate::landing::{LandReport, StackLanding, Via};
 use crate::objects::require_admitted;
 use crate::operation::{Cx, Page, Run, emit_as, list_page};
 use crate::orgs::require_org;
-use crate::pipeline_spec::{ProjectFile, Trigger};
+use crate::pipeline_spec::{Trigger, load_project_file};
 use crate::pipelines::{PipelineRun, Purpose, Start, load_run, repo_of_job};
 use crate::refs::resolve;
 use crate::repos::{Repo, branch_ref, require_repo};
-use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{Caller, StandingOrder};
 use oaktree_crypto::ObjectId;
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::ops::ControlFlow;
+pub use oaktree_api::breakages::*;
 
 const LANDINGS: &str = "repo.landings";
 const HEALTH: &str = "repo.branch_health";
@@ -25,54 +25,6 @@ const BREAKAGES: &str = "repo.breakages";
 pub const REPAIR_ORDERS: &str = "repo.repair_orders";
 const MOST_SUSPECTS: usize = 4096;
 const REPAIRER: &str = "auto-revert";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct LandingRecord {
-    pub branch: String,
-    pub head: ObjectId,
-    pub parent: Option<ObjectId>,
-    pub changes: Vec<ObjectId>,
-    pub review: Option<u64>,
-    pub by: String,
-    pub at_ns: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SearchState {
-    Confirming,
-    Searching,
-    Found,
-    #[schemars(description = "The same pipeline passed on the same change the second time")]
-    Flaky,
-    GaveUp,
-}
-
-impl SearchState {
-    fn is_over(self) -> bool {
-        !matches!(self, Self::Confirming | Self::Searching)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Breakage {
-    pub number: u64,
-    pub pipeline: String,
-    pub branch: String,
-    #[schemars(description = "The newest change known to pass")]
-    pub good: ObjectId,
-    #[schemars(description = "The oldest change known to fail")]
-    pub bad: ObjectId,
-    pub state: SearchState,
-    pub undo_it: bool,
-    pub culprit: Option<LandingRecord>,
-    pub undone_by: Option<ObjectId>,
-    pub note: Option<String>,
-    pub testing: Option<ObjectId>,
-    pub runs: Vec<u64>,
-    pub started_by: String,
-    pub started_at_ns: i64,
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Health {
@@ -358,7 +310,7 @@ impl PlatformService {
         now_ns: i64,
     ) -> Result<(), PlatformError> {
         let tree = self.engine().derive_tree_manifest(&change)?;
-        let pipelines = match ProjectFile::load(self.cas(), Some(&tree)) {
+        let pipelines = match load_project_file(self.cas(), Some(&tree)) {
             Ok(file) => file.pipelines,
             Err(PlatformError::Validation(_)) => Default::default(),
             Err(other) => return Err(other),
@@ -495,23 +447,6 @@ fn broken_by(repo: &Repo, run: &PipelineRun, good: ObjectId, now_ns: i64) -> Bre
     }
 }
 
-operation! {
-    "breakage.find" Post "/v1/repos/{org}/{repo}/breakages"
-    "Find which landing broke a pipeline, by running it on the landings in between"
-    struct FindBreakage {
-        pipeline: String,
-        #[schemars(description = "A landed change where it passed")]
-        good: String,
-        #[serde(default)]
-        #[schemars(description = "A landed change where it fails; the branch's newest if left out")]
-        bad: Option<String>,
-        #[serde(default)]
-        #[schemars(description = "The default branch if left out")]
-        branch: Option<String>,
-    }
-    repo RunPipelines => Breakage
-}
-
 impl Run for FindBreakage {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Breakage, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
@@ -545,7 +480,7 @@ impl Run for FindBreakage {
             )));
         }
         let tree = cx.service.engine().derive_tree_manifest(&bad)?;
-        let file = ProjectFile::load(cx.service.cas(), Some(&tree))?;
+        let file = load_project_file(cx.service.cas(), Some(&tree))?;
         if !file.pipelines.contains_key(&self.pipeline) {
             return Err(PlatformError::NotFound(format!("pipeline '{}'", self.pipeline)));
         }
@@ -553,32 +488,11 @@ impl Run for FindBreakage {
     }
 }
 
-operation! {
-    "breakage.get" Get "/v1/repos/{org}/{repo}/breakages/{number}"
-    "Show a search for the landing that broke a pipeline"
-    struct GetBreakage { number: u64 }
-    repo ReadRepo => Breakage
-}
-
 impl Run for GetBreakage {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Breakage, PlatformError> {
         let repo_id = cx.target().id.clone();
         load_breakage(cx.tx, &repo_id, self.number)
     }
-}
-
-operation! {
-    "breakage.list" Get "/v1/repos/{org}/{repo}/breakages"
-    "List searches for landings that broke a pipeline"
-    struct ListBreakages {
-        #[serde(default)]
-        state: Option<SearchState>,
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Page<Breakage>
 }
 
 impl Run for ListBreakages {

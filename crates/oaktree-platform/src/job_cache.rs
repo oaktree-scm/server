@@ -5,29 +5,13 @@ use oaktree_core::RepoPath;
 use oaktree_crypto::{HashDomain, ObjectId, hash_chunks};
 use oaktree_derive::{DirEntry, TreeStager};
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+pub use oaktree_api::job_cache::*;
 
 const RESULTS: &str = "repo.job_results";
 const MOST_REMEMBERED: usize = 8;
 const MOST_REMEMBERED_BYTES: usize = 32 << 20;
-pub const MOST_OBSERVED: usize = 200_000;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Observed {
-    #[schemars(description = "Every path the job looked for, including ones that did not exist")]
-    pub files: BTreeSet<RepoPath>,
-    #[schemars(description = "Every directory the job listed; an empty string is the top")]
-    pub directories: BTreeSet<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct JobPlace {
-    pub run: u64,
-    pub job: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Remembered {

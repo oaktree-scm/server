@@ -1,14 +1,13 @@
+use crate::PlatformError;
 use crate::experiments::Better;
 use crate::objects::is_admitted;
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::repos::{branch_ref, require_repo};
-use crate::{PlatformError, operation};
 use oaktree_core::validate_clean_text;
 use oaktree_crypto::ObjectId;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cmp::Ordering;
+pub use oaktree_api::metrics::*;
 
 const METRICS: &str = "repo.metrics";
 const RECENT: &str = "repo.metrics_recent";
@@ -18,24 +17,6 @@ const COMPARED_WITH: usize = 20;
 const FEWEST_TO_COMPARE: usize = 3;
 const UNUSUAL: f64 = 3.5;
 const SMALLEST_SPREAD: f64 = 0.005;
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Measurement {
-    pub name: String,
-    pub change: ObjectId,
-    pub better: Better,
-    pub unit: String,
-    pub median: f64,
-    pub samples: usize,
-    #[schemars(description = "Whether the change is on the default branch")]
-    pub landed: bool,
-    #[schemars(description = "Typical value before; none until there are enough to compare")]
-    pub usual: Option<f64>,
-    #[schemars(description = "Whether this is clearly worse than usual")]
-    pub worse: bool,
-    pub recorded_by: String,
-    pub recorded_at_ns: i64,
-}
 
 pub fn median(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
@@ -65,20 +46,6 @@ fn check_name(name: &str) -> Result<(), PlatformError> {
     } else {
         Err(PlatformError::Validation(format!("'{name}' can't be a metric name")))
     }
-}
-
-operation! {
-    "metric.record" Post "/v1/repos/{org}/{repo}/metrics"
-    "Record a measurement of a change, such as a benchmark, and compare it with earlier ones"
-    struct RecordMetric {
-        name: String,
-        change: ObjectId,
-        better: Better,
-        samples: Vec<f64>,
-        #[serde(default)]
-        unit: String,
-    }
-    repo WriteArtifacts => Measurement
 }
 
 impl Run for RecordMetric {
@@ -137,20 +104,6 @@ impl Run for RecordMetric {
         }
         Ok(measurement)
     }
-}
-
-operation! {
-    "metric.list" Get "/v1/repos/{org}/{repo}/metrics" "See how a measurement developed"
-    struct ListMetrics {
-        #[serde(default)]
-        #[schemars(description = "One metric; all of them if left out")]
-        name: Option<String>,
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Page<Measurement>
 }
 
 impl Run for ListMetrics {

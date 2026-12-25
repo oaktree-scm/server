@@ -1,35 +1,24 @@
+use crate::{PlatformError, PlatformService};
 use crate::egress::Outbound;
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::pipeline_spec::{check_patterns, matches_any};
 use crate::redact::Redactor;
 use crate::repos::Repo;
-use crate::{PlatformError, PlatformService, operation};
 use oaktree_crypto::{
     CryptoError, HybridKemPublicKey, KeyRing, SealedEnvelope, aead_open_dek, aead_seal_dek,
     fill_random,
 };
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use zeroize::Zeroizing;
+pub use oaktree_api::secrets::*;
 
 const SECRETS: &str = "repo.secrets";
 const LARGEST_SECRET: usize = 64 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SecretInfo {
-    pub name: String,
-    pub environment: Option<String>,
-    pub branches: Vec<String>,
-    pub repo_ids: Option<BTreeSet<String>>,
-    pub hosts: BTreeSet<String>,
-    pub set_by: String,
-    pub set_at_ns: i64,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredSecret {
@@ -38,12 +27,6 @@ struct StoredSecret {
     nonce: [u8; 12],
     #[serde(with = "oaktree_crypto::encoding")]
     sealed: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct SealedSecret {
-    pub name: String,
-    pub envelope: SealedEnvelope,
 }
 
 pub struct SecretUse<'a> {
@@ -177,10 +160,6 @@ pub fn open_secrets(
     Ok(opened)
 }
 
-pub fn job_secret_context(repo_id: &str, lease: &str, name: &str) -> Vec<u8> {
-    format!("oaktree.job.secret.v1:{repo_id}:{lease}:{name}").into_bytes()
-}
-
 pub fn seal_for_runner(
     secrets: &BTreeMap<String, Zeroizing<Vec<u8>>>,
     recipient: &HybridKemPublicKey,
@@ -304,25 +283,6 @@ fn delete_secret(tx: &mut Transaction, owner: &str, name: &str) -> Result<(), Pl
     Ok(tx.delete(SECRETS, &place)?)
 }
 
-operation! {
-    "secret.set" Put "/v1/repos/{org}/{repo}/secrets/{name}"
-    "Store a secret for jobs; its value can never be read back"
-    struct SetSecret {
-        name: String,
-        value: String,
-        #[serde(default)]
-        #[schemars(description = "Only for deployments to this environment")]
-        environment: Option<String>,
-        #[serde(default)]
-        #[schemars(description = "Only for changes that landed on these branches")]
-        branches: Vec<String>,
-        #[serde(default)]
-        #[schemars(description = "Hosts that 'secret call' may send it to")]
-        hosts: BTreeSet<String>,
-    }
-    repo ManageSecrets => SecretInfo, Secret
-}
-
 impl Run for SetSecret {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<SecretInfo, PlatformError> {
         let repo_id = cx.target().id.clone();
@@ -346,28 +306,11 @@ impl Run for SetSecret {
     }
 }
 
-operation! {
-    "secret.list" Get "/v1/repos/{org}/{repo}/secrets" "List secret names and who may use them"
-    struct ListSecrets {
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ManageSecrets => Page<SecretInfo>
-}
-
 impl Run for ListSecrets {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<SecretInfo>, PlatformError> {
         let repo_id = cx.target().id.clone();
         list_secrets(cx.tx, &repo_id, self.after.as_deref(), self.limit)
     }
-}
-
-operation! {
-    "secret.delete" Delete "/v1/repos/{org}/{repo}/secrets/{name}" "Delete a secret"
-    struct DeleteSecret { name: String }
-    repo ManageSecrets => ()
 }
 
 impl Run for DeleteSecret {
@@ -376,25 +319,6 @@ impl Run for DeleteSecret {
         delete_secret(cx.tx, &repo_id, &self.name)?;
         cx.emit("secret.deleted", json!({ "name": self.name }))
     }
-}
-
-operation! {
-    "org_secret.set" Put "/v1/orgs/{org}/secrets/{name}"
-    "Store a secret for several repositories of an organization"
-    struct SetOrgSecret {
-        name: String,
-        value: String,
-        #[serde(default)]
-        #[schemars(description = "Repositories that may use it; leave out for all")]
-        repos: Option<BTreeSet<String>>,
-        #[serde(default)]
-        environment: Option<String>,
-        #[serde(default)]
-        branches: Vec<String>,
-        #[serde(default)]
-        hosts: BTreeSet<String>,
-    }
-    org AdminOrg => SecretInfo, Secret
 }
 
 impl Run for SetOrgSecret {
@@ -424,28 +348,11 @@ impl Run for SetOrgSecret {
     }
 }
 
-operation! {
-    "org_secret.list" Get "/v1/orgs/{org}/secrets" "List an organization's secrets"
-    struct ListOrgSecrets {
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    org AdminOrg => Page<SecretInfo>
-}
-
 impl Run for ListOrgSecrets {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<SecretInfo>, PlatformError> {
         let org_id = cx.target().id.clone();
         list_secrets(cx.tx, &org_id, self.after.as_deref(), self.limit)
     }
-}
-
-operation! {
-    "org_secret.delete" Delete "/v1/orgs/{org}/secrets/{name}" "Delete an organization's secret"
-    struct DeleteOrgSecret { name: String }
-    org AdminOrg => ()
 }
 
 impl Run for DeleteOrgSecret {
@@ -454,47 +361,6 @@ impl Run for DeleteOrgSecret {
         delete_secret(cx.tx, &org_id, &self.name)?;
         cx.emit("secret.deleted", json!({ "name": self.name }))
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct CallResult {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: String,
-}
-
-operation! {
-    "secret.call" Post "/v1/repos/{org}/{repo}/secrets/{name}/call"
-    "Call an approved web address with a secret, without ever seeing the secret"
-    struct CallWithSecret {
-        name: String,
-        url: String,
-        #[serde(default = "get")]
-        method: String,
-        #[serde(default = "authorization")]
-        #[schemars(description = "The header that carries the secret")]
-        header: String,
-        #[serde(default = "bearer")]
-        #[schemars(description = "Text put before the secret in that header")]
-        prefix: String,
-        #[serde(default)]
-        headers: BTreeMap<String, String>,
-        #[serde(default)]
-        body: String,
-    }
-    repo WriteRepo => CallResult, ByItself
-}
-
-fn get() -> String {
-    "GET".to_string()
-}
-
-fn authorization() -> String {
-    "authorization".to_string()
-}
-
-fn bearer() -> String {
-    "Bearer ".to_string()
 }
 
 impl Run for CallWithSecret {

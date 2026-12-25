@@ -1,3 +1,4 @@
+use crate::{PlatformError, PlatformService};
 use crate::branch_work::{BranchWork, ask, may_pass};
 use crate::checks::{CheckState, checks_of};
 use crate::issues::{next_number, numbered};
@@ -7,9 +8,8 @@ use crate::operation::{Cx, Run, emit_as, emit_event};
 use crate::orgs::require_org;
 use crate::pipeline_spec::{PROJECT_FILE, Trigger};
 use crate::pipelines::{Purpose, Scheduler, Start, lane, load_run, repo_of_job};
-use crate::repos::{Repo, branch_ref, require_repo};
+use crate::repos::{Repo, branch_ref, landing_policy, require_repo};
 use crate::reviews::{Review, ReviewState, load_review};
-use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{Permissions, StandingOrder, Ttl, audit_permit};
 use oaktree_crypto::ObjectId;
 use oaktree_merge::{
@@ -17,26 +17,15 @@ use oaktree_merge::{
     StackRejection,
 };
 use oaktree_storage::{StorageError, Transaction};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeSet, VecDeque};
+pub use oaktree_api::merge_queue::*;
 
 pub const QUEUES: &str = "repo.merge_queues";
 pub const QUEUE_ENTRIES: &str = "repo.merge_queue_entries";
 const LONGEST_WAIT: Ttl = Ttl::days(7);
 const MOST_WAITING: usize = 2000;
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct QueueEntry {
-    pub review: u64,
-    pub branch: String,
-    pub changes: Vec<ObjectId>,
-    pub added_by: String,
-    pub added_at_ns: i64,
-    #[schemars(description = "Why it left the queue without landing")]
-    pub removed_because: Option<String>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Held {
@@ -443,7 +432,7 @@ impl PlatformService {
                 Err(error) => out.push((*number, error.to_string())),
             }
         }
-        let prepared = self.landing().prepare(onto, &stacks, &repo.policy.landing_policy())?;
+        let prepared = self.landing().prepare(onto, &stacks, &landing_policy(&repo.policy))?;
         let mut members: Vec<Member> = Vec::new();
         let mut later = Vec::new();
         for (review, stack) in reviews.into_iter().zip(prepared.stacks) {
@@ -620,13 +609,6 @@ impl PlatformService {
     }
 }
 
-operation! {
-    "review.queue" Post "/v1/repos/{org}/{repo}/reviews/{number}/queue"
-    "Put a review in its branch's merge queue, to land once it passes together with those before it"
-    struct QueueReview { number: u64 }
-    repo Land => QueueEntry, ByItself
-}
-
 impl Run for QueueReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<QueueEntry, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
@@ -680,13 +662,6 @@ impl Run for QueueReview {
     }
 }
 
-operation! {
-    "review.unqueue" Delete "/v1/repos/{org}/{repo}/reviews/{number}/queue"
-    "Take a review out of the merge queue"
-    struct UnqueueReview { number: u64 }
-    repo Review => QueueEntry
-}
-
 impl Run for UnqueueReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<QueueEntry, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
@@ -703,34 +678,6 @@ impl Run for UnqueueReview {
         queue_entry(cx.tx, &repo.id, self.number)?
             .ok_or_else(|| PlatformError::NotFound(format!("review {} in the queue", self.number)))
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TestedBatch {
-    pub number: u64,
-    pub reviews: Vec<u64>,
-    #[schemars(description = "What the branch will be if this passes")]
-    pub change: ObjectId,
-    pub runs: Vec<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct QueueReport {
-    pub branch: String,
-    pub testing: Option<TestedBatch>,
-    #[schemars(description = "Reviews still to be tested, in order")]
-    pub waiting: Vec<QueueEntry>,
-}
-
-operation! {
-    "review.show_queue" Get "/v1/repos/{org}/{repo}/queue"
-    "Show a branch's merge queue"
-    struct ShowQueue {
-        #[serde(default)]
-        #[schemars(description = "The default branch if left out")]
-        branch: Option<String>,
-    }
-    repo ReadRepo => QueueReport
 }
 
 impl Run for ShowQueue {

@@ -1,13 +1,12 @@
+use crate::PlatformError;
 use crate::operation::{Cx, Page, Run, list_page};
-use crate::{PlatformError, operation};
 use oaktree_auth::{Permissions, Ttl, random_id};
 use oaktree_core::{RepoPath, validate_clean_text};
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
+pub use oaktree_api::leases::*;
 
 const LEASES: &str = "repo.leases";
 const LONGEST: Ttl = Ttl::hours(8);
@@ -17,18 +16,6 @@ const MOST_PATHS: usize = 100;
 const MOST_LEASES: usize = 5000;
 const MOST_FOR_ONE: usize = 1000;
 const NS_PER_MINUTE: i64 = 60_000_000_000;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Lease {
-    pub id: String,
-    pub holder: String,
-    pub sponsor: String,
-    pub paths: Vec<RepoPath>,
-    pub exclusive: bool,
-    pub objective: String,
-    pub taken_at_ns: i64,
-    pub expires_at_ns: i64,
-}
 
 fn find_active(
     tx: &mut Transaction,
@@ -62,24 +49,6 @@ pub fn blocking_lease(
     find_active(tx, repo_id, now_ns, |lease| {
         lease.exclusive && lease.holder != actor && paths.meet(&lease.paths)
     })
-}
-
-operation! {
-    "lease.take" Post "/v1/repos/{org}/{repo}/leases"
-    "Tell others you are working on some paths, or keep others from landing there"
-    struct TakeLease {
-        paths: Vec<RepoPath>,
-        objective: String,
-        #[serde(default)]
-        exclusive: bool,
-        #[serde(default = "one_hour")]
-        ttl_seconds: Ttl,
-    }
-    repo WriteRepo => Lease
-}
-
-fn one_hour() -> Ttl {
-    Ttl::hours(1)
 }
 
 impl Run for TakeLease {
@@ -140,16 +109,6 @@ impl Run for TakeLease {
     }
 }
 
-operation! {
-    "lease.renew" Post "/v1/repos/{org}/{repo}/leases/{id}" "Extend a lease you hold"
-    struct RenewLease {
-        id: String,
-        #[serde(default = "one_hour")]
-        ttl_seconds: Ttl,
-    }
-    repo WriteRepo => Lease
-}
-
 fn held_lease(
     tx: &mut Transaction,
     key: &str,
@@ -173,13 +132,6 @@ impl Run for RenewLease {
     }
 }
 
-operation! {
-    "lease.release" Delete "/v1/repos/{org}/{repo}/leases/{id}"
-    "Give up a lease; its sponsor and administrators can end it too"
-    struct ReleaseLease { id: String }
-    repo WriteRepo => Lease
-}
-
 impl Run for ReleaseLease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Lease, PlatformError> {
         let key = format!("{}/{}", cx.target().id, self.id);
@@ -192,17 +144,6 @@ impl Run for ReleaseLease {
         cx.emit("lease.released", json!({ "id": lease.id }))?;
         Ok(lease)
     }
-}
-
-operation! {
-    "lease.list" Get "/v1/repos/{org}/{repo}/leases" "See who is working where"
-    struct ListLeases {
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Page<Lease>
 }
 
 impl Run for ListLeases {

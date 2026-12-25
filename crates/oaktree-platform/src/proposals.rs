@@ -1,44 +1,20 @@
+use crate::{PlatformError, registry};
 use crate::directory::find_org;
 use crate::issues::next_number;
 use crate::operation::{Approval, Commits, Cx, Entry, Page, Run, list_page};
 use crate::orgs::Org;
-use crate::{PlatformError, operation, registry};
 use oaktree_auth::{OrgName, Ttl};
 use oaktree_core::validate_clean_text;
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use std::collections::BTreeSet;
+pub use oaktree_api::proposals::*;
 
 const PROPOSALS: &str = "sys.proposals";
 const OPEN_FOR: Ttl = Ttl::days(7);
 const LONGEST_REASON: usize = 4096;
 const MOST_INPUT: usize = 64 * 1024;
-
 const ALWAYS_GUARDED: [&str; 2] = ["org.update", "member.set"];
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ProposalState {
-    Open,
-    Done { approved_by: String, at_ns: i64 },
-    Withdrawn { by: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Proposal {
-    pub number: u64,
-    pub operation: String,
-    pub input: Map<String, Value>,
-    pub reason: String,
-    pub proposed_by: String,
-    pub sponsor: String,
-    #[serde(flatten)]
-    pub state: ProposalState,
-    pub created_at_ns: i64,
-    pub expires_at_ns: i64,
-}
 
 fn find_operation(name: &str) -> Result<&'static Entry, PlatformError> {
     registry::find(name).ok_or_else(|| PlatformError::NotFound(format!("operation '{name}'")))
@@ -68,19 +44,6 @@ fn place(org_id: &str, number: u64) -> String {
 fn load(tx: &mut Transaction, org_id: &str, number: u64) -> Result<Proposal, PlatformError> {
     tx.get(PROPOSALS, &place(org_id, number))?
         .ok_or_else(|| PlatformError::NotFound(format!("proposal {number}")))
-}
-
-operation! {
-    "proposal.create" Post "/v1/orgs/{org}/proposals"
-    "Ask a second person to carry out something that needs two people"
-    struct CreateProposal {
-        #[schemars(description = "Such as 'repo.set_policy'")]
-        operation: String,
-        #[schemars(description = "What that operation is given")]
-        input: Map<String, Value>,
-        reason: String,
-    }
-    org ReadOrg => Proposal
 }
 
 impl Run for CreateProposal {
@@ -128,19 +91,6 @@ impl Run for CreateProposal {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Carried {
-    pub proposal: Proposal,
-    pub result: Value,
-}
-
-operation! {
-    "proposal.approve" Post "/v1/orgs/{org}/proposals/{number}/approve"
-    "Agree to a proposal and carry it out; you need the permission for it yourself"
-    struct ApproveProposal { number: u64 }
-    org ReadOrg => Carried
-}
-
 impl Run for ApproveProposal {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Carried, PlatformError> {
         let org_id = cx.target().id.clone();
@@ -175,13 +125,6 @@ impl Run for ApproveProposal {
     }
 }
 
-operation! {
-    "proposal.withdraw" Delete "/v1/orgs/{org}/proposals/{number}"
-    "Close a proposal without carrying it out"
-    struct WithdrawProposal { number: u64 }
-    org ReadOrg => Proposal
-}
-
 impl Run for WithdrawProposal {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Proposal, PlatformError> {
         let org_id = cx.target().id.clone();
@@ -200,20 +143,6 @@ impl Run for WithdrawProposal {
         cx.emit("proposal.withdrawn", json!({ "proposal": proposal.number }))?;
         Ok(proposal)
     }
-}
-
-operation! {
-    "proposal.list" Get "/v1/orgs/{org}/proposals" "List proposals waiting for a second person"
-    struct ListProposals {
-        #[serde(default)]
-        #[schemars(description = "Also show the ones that are done, withdrawn or too old")]
-        all: bool,
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    org ReadOrg => Page<Proposal>
 }
 
 impl Run for ListProposals {

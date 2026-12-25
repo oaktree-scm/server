@@ -1,88 +1,22 @@
+use crate::{PlatformError, PlatformService};
 use crate::directory::{check_shown_name, find_org, repo_id_by_name, validate_slug};
-use crate::operation::{Cx, Page, Run, list_page};
+use crate::operation::{Cx, Page, PublicCx, PublicRun, Run, list_page};
 use crate::orgs::{Member, Role, drop_member, found_org, load_member};
 use crate::repos::add_collaborator;
-use crate::{PlatformError, PlatformService, operation, public_operation};
 use oaktree_auth::{
-    Account, AccountKey, AccountKind, AdminRepo, AgentSpec, Binding, Delegation, DeviceLoginStarted, IssuedToken,
-    KeyProof, Narrowing, OrgName, Permissions, ProofKeyRequest, RepoName, RepoRef, Subject, Ttl,
-    account_key_name, active_account, approve_device_login, check_sign_in, find_device_login, finish_device_login, load_account,
-    random_id, save_account, start_device_login,
+    AdminRepo, Binding, Delegation, IssuedToken, Narrow, Narrowing, OrgName, Permissions,
+    ProofKeyRequest, RepoName, RepoRef, Subject, Ttl, account_key_name, active_account,
+    add_account_key, approve_device_login, check_sign_in, find_device_login, finish_device_login,
+    load_account, random_id, save_account, start_device_login,
 };
-use oaktree_core::RepoPath;
-use oaktree_crypto::{HybridKemPublicKey, HybridPublicKey, HybridSignature, SealedEnvelope};
+use oaktree_crypto::{HybridPublicKey, SealedEnvelope};
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+pub use oaktree_api::accounts::*;
 
 const CODES: &str = "sys.enrollment_codes";
 const OPERATOR: &str = "sys.operator";
-const SESSION: Ttl = Ttl::hours(1);
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct KeyView {
-    pub key_id: String,
-    pub label: String,
-    pub permissions: Permissions,
-    pub write_paths: Vec<RepoPath>,
-    pub org_id: Option<String>,
-    pub repo_id: Option<String>,
-    pub added_at_ns: i64,
-    pub expires_at_ns: Option<i64>,
-    pub removed: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct AccountView {
-    pub id: String,
-    pub display_name: String,
-    #[serde(flatten)]
-    pub kind: AccountKind,
-    pub platform_admin: bool,
-    pub disabled: bool,
-    pub created_at_ns: i64,
-    pub keys: Vec<KeyView>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Profile {
-    pub id: String,
-    pub display_name: String,
-    #[serde(flatten)]
-    pub kind: AccountKind,
-    pub signing_keys: Vec<HybridPublicKey>,
-}
-
-impl From<&AccountKey> for KeyView {
-    fn from(key: &AccountKey) -> Self {
-        Self {
-            key_id: key.public_key.key_id_hex(),
-            label: key.label.clone(),
-            permissions: key.limits.permissions,
-            write_paths: key.limits.write_paths.clone(),
-            org_id: key.limits.org_id.clone(),
-            repo_id: key.limits.repo_id.clone(),
-            added_at_ns: key.added_at_ns,
-            expires_at_ns: key.expires_at_ns,
-            removed: key.removed_at_ns.is_some(),
-        }
-    }
-}
-
-impl From<Account> for AccountView {
-    fn from(account: Account) -> Self {
-        Self {
-            keys: account.keys.iter().map(KeyView::from).collect(),
-            id: account.id,
-            display_name: account.display_name,
-            kind: account.kind,
-            platform_admin: account.platform_admin,
-            disabled: account.disabled,
-            created_at_ns: account.created_at_ns,
-        }
-    }
-}
 
 pub(crate) fn own_account(tx: &mut Transaction, subject: &Subject) -> Result<Account, PlatformError> {
     match subject {
@@ -145,69 +79,33 @@ fn first_key(public_key: HybridPublicKey, label: &str, now_ns: i64) -> AccountKe
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Limits {
-    #[serde(default)]
-    #[schemars(description = "Only this organization")]
-    pub org: Option<String>,
-    #[serde(default)]
-    #[schemars(description = "Only this repository of that organization")]
-    pub repo: Option<String>,
-    #[serde(default)]
-    #[schemars(description = "Only these permissions")]
-    pub permissions: Option<Permissions>,
-    #[serde(default)]
-    #[schemars(description = "Changes only under these paths")]
-    pub write_paths: Vec<RepoPath>,
-}
-
-impl Limits {
-    pub fn resolve(
-        &self,
-        tx: &mut Transaction,
-        held: Permissions,
-    ) -> Result<Narrowing, PlatformError> {
-        let org_id = match &self.org {
-            Some(slug) => Some(find_org(tx, OrgName(slug))?.id),
-            None => None,
-        };
-        let repo_id = match (&org_id, &self.repo) {
-            (_, None) => None,
-            (Some(org_id), Some(name)) => Some(
-                repo_id_by_name(tx, org_id, name)?
-                    .ok_or_else(|| PlatformError::NotFound(format!("repository {name}")))?,
-            ),
-            (None, Some(_)) => {
-                return Err(PlatformError::Validation(
-                    "name the organization as well as the repository".to_string(),
-                ));
-            }
-        };
-        Ok(Narrowing {
-            org_id,
-            repo_id,
-            permissions: self.permissions.unwrap_or(held),
-            write_paths: self.write_paths.clone(),
-        })
-    }
-}
-
-operation! {
-    "account.show" Get "/v1/account" "Show who you are signed in as and what this token may do"
-    struct ShowAccount {}
-    TokenScope UseToken => WhoAmI
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct WhoAmI {
-    pub actor: String,
-    pub sponsor: String,
-    pub is_person: bool,
-    pub permissions: Permissions,
-    pub write_paths: Vec<RepoPath>,
-    pub expires_at_ns: i64,
-    pub account: Option<AccountView>,
+pub fn resolve_limits(
+    limits: &Limits,
+    tx: &mut Transaction,
+    held: Permissions,
+) -> Result<Narrowing, PlatformError> {
+    let org_id = match &limits.org {
+        Some(slug) => Some(find_org(tx, OrgName(slug))?.id),
+        None => None,
+    };
+    let repo_id = match (&org_id, &limits.repo) {
+        (_, None) => None,
+        (Some(org_id), Some(name)) => Some(
+            repo_id_by_name(tx, org_id, name)?
+                .ok_or_else(|| PlatformError::NotFound(format!("repository {name}")))?,
+        ),
+        (None, Some(_)) => {
+            return Err(PlatformError::Validation(
+                "name the organization as well as the repository".to_string(),
+            ));
+        }
+    };
+    Ok(Narrowing {
+        org_id,
+        repo_id,
+        permissions: limits.permissions.unwrap_or(held),
+        write_paths: limits.write_paths.clone(),
+    })
 }
 
 impl Run for ShowAccount {
@@ -228,12 +126,6 @@ impl Run for ShowAccount {
     }
 }
 
-operation! {
-    "account.get" Get "/v1/accounts/{account}" "Show someone's public profile and signing keys"
-    struct GetAccount { account: String }
-    AccountScope UseAccount => Profile
-}
-
 impl Run for GetAccount {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Profile, PlatformError> {
         let account = load_account(cx.tx, &self.account)?
@@ -247,17 +139,6 @@ impl Run for GetAccount {
     }
 }
 
-operation! {
-    "account.list" Get "/v1/accounts" "List every account"
-    struct ListAccounts {
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    PlatformScope AdminPlatform => Page<AccountView>
-}
-
 impl Run for ListAccounts {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<AccountView>, PlatformError> {
         let all = |_: &Account| true;
@@ -265,12 +146,6 @@ impl Run for ListAccounts {
             list_page(cx.tx, "sys.accounts", "", self.after.as_deref(), self.limit, all)?;
         Ok(page.map(Into::into))
     }
-}
-
-operation! {
-    "account.update" Patch "/v1/account" "Change your display name"
-    struct UpdateAccount { display_name: String }
-    AccountScope ManageAccount => AccountView
 }
 
 impl Run for UpdateAccount {
@@ -281,19 +156,6 @@ impl Run for UpdateAccount {
         save_account(cx.tx, &account)?;
         Ok(account.into())
     }
-}
-
-operation! {
-    "account.administer" Patch "/v1/accounts/{account}"
-    "Enable or disable an account, or change its platform administrator status"
-    struct AdministerAccount {
-        account: String,
-        #[serde(default)]
-        disabled: Option<bool>,
-        #[serde(default)]
-        platform_admin: Option<bool>,
-    }
-    PlatformScope AdminPlatform => AccountView
 }
 
 impl Run for AdministerAccount {
@@ -315,25 +177,12 @@ impl Run for AdministerAccount {
     }
 }
 
-operation! {
-    "key.add" Post "/v1/account/keys" "Add a key you can sign in and sign changes with"
-    struct AddKey {
-        public_key: HybridPublicKey,
-        label: String,
-        #[serde(default)]
-        limits: Limits,
-        #[serde(default)]
-        ttl_seconds: Option<Ttl>,
-    }
-    AccountScope ManageAccount => KeyView
-}
-
 impl Run for AddKey {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<KeyView, PlatformError> {
         check_shown_name(&self.label)?;
         let mut account = unmanaged_account(cx.tx, cx.permit.subject())?;
         let held = &cx.permit.token().claims.limits;
-        let wanted = self.limits.resolve(cx.tx, held.permissions)?;
+        let wanted = resolve_limits(&self.limits, cx.tx, held.permissions)?;
         let claims = &cx.permit.token().claims;
         let used = account.keys.iter().find(|key| Some(key.public_key.key_id) == claims.bound_key_id);
         let longest = used.map_or(Some(claims.expires_at_ns), |key| key.expires_at_ns);
@@ -347,17 +196,10 @@ impl Run for AddKey {
             removed_at_ns: None,
         };
         let view = KeyView::from(&key);
-        account.add_key(key)?;
+        add_account_key(&mut account, key)?;
         save_account(cx.tx, &account)?;
         Ok(view)
     }
-}
-
-operation! {
-    "key.remove" Delete "/v1/account/keys/{key_id}"
-    "Remove a key and end every session that used it"
-    struct RemoveKey { key_id: String }
-    AccountScope ManageAccount => KeyView
 }
 
 impl Run for RemoveKey {
@@ -383,24 +225,6 @@ impl Run for RemoveKey {
     }
 }
 
-operation! {
-    "device.approve" Post "/v1/account/devices"
-    "Approve a sign-in that another machine started, using the code it shows"
-    struct ApproveDevice {
-        user_code: String,
-        #[serde(default)]
-        limits: Limits,
-    }
-    AccountScope ManageAccount => ApprovedDevice
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct ApprovedDevice {
-    pub label: String,
-    pub key_id: String,
-    pub permissions: Permissions,
-}
-
 impl Run for ApproveDevice {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ApprovedDevice, PlatformError> {
         if !cx.permit.is_person() {
@@ -409,7 +233,7 @@ impl Run for ApproveDevice {
         let mut account = unmanaged_account(cx.tx, cx.permit.subject())?;
         let (_, login) = find_device_login(cx.tx, &self.user_code, cx.now_ns)?;
         let held = &cx.permit.token().claims.limits;
-        let wanted = self.limits.resolve(cx.tx, held.permissions)?;
+        let wanted = resolve_limits(&self.limits, cx.tx, held.permissions)?;
         let limits = held.narrow(wanted)?;
         approve_device_login(cx.tx, &self.user_code, &mut account, &limits, None, cx.now_ns)?;
         Ok(ApprovedDevice {
@@ -420,37 +244,10 @@ impl Run for ApproveDevice {
     }
 }
 
-operation! {
-    "token.create" Post "/v1/tokens"
-    "Create a narrower token from yours, for example to give to an agent"
-    struct CreateToken {
-        #[serde(default)]
-        #[schemars(description = "Give the token to a new agent that acts under your name")]
-        agent: Option<AgentSpec>,
-        #[serde(default)]
-        limits: Limits,
-        #[serde(default = "session")]
-        ttl_seconds: Ttl,
-        #[serde(default)]
-        #[schemars(description = "Only usable together with this key")]
-        bound_key: Option<HybridPublicKey>,
-        #[serde(default)]
-        #[schemars(
-            description = "Usable without any key, as container tools need; keep it like a password"
-        )]
-        loose: bool,
-    }
-    TokenScope UseToken => IssuedToken, Secret
-}
-
-fn session() -> Ttl {
-    SESSION
-}
-
 impl Run for CreateToken {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<IssuedToken, PlatformError> {
         let token = cx.permit.token();
-        let limits = self.limits.resolve(cx.tx, token.claims.limits.permissions)?;
+        let limits = resolve_limits(&self.limits, cx.tx, token.claims.limits.permissions)?;
         Ok(cx.service.auth().delegate(
             cx.tx,
             token,
@@ -474,17 +271,6 @@ impl Run for CreateToken {
     }
 }
 
-operation! {
-    "token.proof_key" Post "/v1/tokens/proof-key"
-    "Get a key that proves requests made with this token quickly, sealed so that only you can open it"
-    struct AskForProofKey {
-        public_key: HybridPublicKey,
-        seal_to: HybridKemPublicKey,
-        signature: HybridSignature,
-    }
-    TokenScope UseToken => SealedEnvelope, ByItself
-}
-
 impl Run for AskForProofKey {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<SealedEnvelope, PlatformError> {
         Ok(cx.service.auth().proof_key(
@@ -496,17 +282,6 @@ impl Run for AskForProofKey {
             },
         )?)
     }
-}
-
-operation! {
-    "token.list" Get "/v1/tokens" "List tokens that act under your name"
-    struct ListTokens {
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    TokenScope UseToken => Page<oaktree_auth::TokenRecord>
 }
 
 impl Run for ListTokens {
@@ -522,13 +297,6 @@ impl Run for ListTokens {
             |record: &oaktree_auth::TokenRecord| record.expires_at_ns >= now,
         )
     }
-}
-
-operation! {
-    "token.revoke" Delete "/v1/tokens/{token_id}"
-    "Revoke one of your tokens and everything created from it"
-    struct RevokeToken { token_id: String }
-    TokenScope UseToken => oaktree_auth::TokenRecord
 }
 
 impl Run for RevokeToken {
@@ -553,34 +321,11 @@ impl Run for RevokeToken {
     }
 }
 
-operation! {
-    "account.sign_out" Post "/v1/account/sign-out"
-    "End every session and revoke every token of your account"
-    struct SignOutEverywhere {}
-    AccountScope ManageAccount => u64
-}
-
 impl Run for SignOutEverywhere {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<u64, PlatformError> {
         let sponsor = cx.permit.sponsor();
         Ok(cx.service.auth().revoke_all(cx.tx, &sponsor)?)
     }
-}
-
-operation! {
-    "service_account.create" Post "/v1/orgs/{org}/service-accounts"
-    "Create an account for automation that belongs to an organization"
-    struct CreateServiceAccount {
-        name: String,
-        public_key: HybridPublicKey,
-        role: Role,
-        #[serde(default)]
-        display_name: Option<String>,
-        #[serde(default)]
-        #[schemars(description = "Only one repository, or only some paths")]
-        limits: Limits,
-    }
-    org AdminOrg => AccountView
 }
 
 impl Run for CreateServiceAccount {
@@ -616,7 +361,7 @@ impl Run for CreateServiceAccount {
             }
             None => self.role,
         };
-        key.limits = own.resolve(cx.tx, self.role.permissions())?;
+        key.limits = resolve_limits(&own, cx.tx, self.role.permissions())?;
         if !self.role.permissions().contains(key.limits.permissions) {
             return Err(PlatformError::Validation("the role does not allow that much".to_string()));
         }
@@ -649,16 +394,6 @@ impl Run for CreateServiceAccount {
     }
 }
 
-operation! {
-    "service_account.remove" Delete "/v1/orgs/{org}/service-accounts/{account}"
-    "Stop an account for automation, now and for good"
-    struct RemoveServiceAccount {
-        #[schemars(description = "Its whole name, such as 'svc.acme.deploy'")]
-        account: String,
-    }
-    org AdminOrg => AccountView
-}
-
 impl Run for RemoveServiceAccount {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountView, PlatformError> {
         let org_id = cx.target().id.clone();
@@ -684,28 +419,6 @@ struct EnrollmentCode {
     #[serde(default)]
     platform_admin: bool,
     expires_at_ns: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct IssuedCode {
-    pub code: String,
-    pub expires_at_ns: i64,
-}
-
-operation! {
-    "account.invite" Post "/v1/accounts/codes"
-    "Create a one-time code to open an account, or to recover one that lost its keys"
-    struct InviteAccount {
-        #[serde(default)]
-        recovers: Option<String>,
-        #[serde(default = "three_days")]
-        ttl_seconds: Ttl,
-    }
-    PlatformScope AdminPlatform => IssuedCode, Secret
-}
-
-fn three_days() -> Ttl {
-    Ttl::days(3)
 }
 
 impl Run for InviteAccount {
@@ -767,19 +480,9 @@ fn take_code(
     Ok(held)
 }
 
-public_operation! {
-    "account.register" Post "/v1/register"
-    "Open an account with your public key"
-    struct Register {
-        account: String,
-        public_key: HybridPublicKey,
-        #[serde(default)]
-        display_name: Option<String>,
-        #[serde(default)]
-        #[schemars(description = "Needed unless this installation has open sign-up")]
-        code: Option<String>,
-    }
-    => AccountView, |input, cx| {
+impl PublicRun for Register {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<AccountView, PlatformError> {
+        let input = self;
         let admin = match &input.code {
             Some(code) => {
                 let held = take_code(cx.tx, code, cx.now_ns)?;
@@ -814,14 +517,9 @@ public_operation! {
     }
 }
 
-public_operation! {
-    "account.recover" Post "/v1/recover"
-    "Replace all keys of an account using a recovery code"
-    struct Recover {
-        code: String,
-        public_key: HybridPublicKey,
-    }
-    => AccountView, |input, cx| {
+impl PublicRun for Recover {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<AccountView, PlatformError> {
+        let input = self;
         let id = take_code(cx.tx, &input.code, cx.now_ns)?.recovers.ok_or_else(|| {
             PlatformError::Validation("that code opens an account; it can't recover one".to_string())
         })?;
@@ -829,26 +527,18 @@ public_operation! {
         for key in &mut account.keys {
             key.removed_at_ns.get_or_insert(cx.now_ns);
         }
-        account.add_key(first_key(input.public_key.clone(), "recovered", cx.now_ns))?;
+        add_account_key(&mut account, first_key(input.public_key.clone(), "recovered", cx.now_ns))?;
         save_account(cx.tx, &account)?;
         cx.service.auth().revoke_all(cx.tx, &format!("account:{id}"))?;
         Ok(account.into())
     }
 }
 
-public_operation! {
-    "session.create" Post "/v1/sessions"
-    "Sign in with a registered key"
-    struct SignIn {
-        proof: KeyProof,
-        #[serde(default)]
-        limits: Limits,
-        #[serde(default = "session")]
-        ttl_seconds: Ttl,
-    }
-    => IssuedToken, |input, cx| {
+impl PublicRun for SignIn {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<IssuedToken, PlatformError> {
+        let input = self;
         let (account, key) = check_sign_in(cx.tx, &input.proof, cx.now_ns)?;
-        let wanted = input.limits.resolve(cx.tx, key.limits.permissions)?;
+        let wanted = resolve_limits(&input.limits, cx.tx, key.limits.permissions)?;
         Ok(cx.service.auth().issue_for_account(
             cx.tx,
             &account,
@@ -860,16 +550,9 @@ public_operation! {
     }
 }
 
-public_operation! {
-    "device.start" Post "/v1/devices"
-    "Start signing in a new machine; someone signed in approves the code it returns"
-    struct StartDevice {
-        public_key: HybridPublicKey,
-        label: String,
-        #[serde(default = "Permissions::everyday")]
-        permissions: Permissions,
-    }
-    => DeviceLoginStarted, |input, cx| {
+impl PublicRun for StartDevice {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<DeviceLoginStarted, PlatformError> {
+        let input = self;
         check_shown_name(&input.label)?;
         let key = input.public_key.clone();
         Ok(start_device_login(
@@ -882,11 +565,9 @@ public_operation! {
     }
 }
 
-public_operation! {
-    "device.finish" Post "/v1/devices/finish"
-    "Ask whether the sign-in was approved; returns the account name once it was"
-    struct FinishDevice { device_code: String }
-    => Option<String>, |input, cx| {
+impl PublicRun for FinishDevice {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<Option<String>, PlatformError> {
+        let input = self;
         Ok(finish_device_login(cx.tx, &input.device_code, cx.now_ns)?)
     }
 }

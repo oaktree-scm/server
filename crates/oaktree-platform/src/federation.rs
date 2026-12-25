@@ -1,24 +1,21 @@
+use crate::{PlatformError, PlatformService};
 use crate::directory::{check_note, repo_id_by_name};
 use crate::egress::{Inbound, Outbound};
-use crate::operation::{Cx, Run};
-use crate::{PlatformError, PlatformService, operation, public_operation};
+use crate::operation::{Cx, PublicCx, PublicRun, Run};
 use oaktree_auth::{
-    AuthError, FederationPolicy, IssuedToken, Issuer, Permissions, Ttl, delete_policy,
-    list_policies, load_issuer, load_policy, random_id, save_issuer, save_policy,
-    verify_external_jwt,
+    AuthError, IssuedToken, Issuer, Permissions, Ttl, delete_policy, list_policies, load_issuer,
+    load_policy, random_id, save_issuer, save_policy, verify_external_jwt,
 };
-use oaktree_core::RepoPath;
 use oaktree_crypto::JwkSet;
 use oaktree_storage::Transaction;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::time::Duration;
+pub use oaktree_api::federation::*;
 
 const KEYS_GOOD_FOR: Ttl = Ttl::hours(12);
 const SOONEST_REFRESH: Ttl = Ttl::minutes(1);
-const LONGEST_TOKEN: Ttl = Ttl::hours(1);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
@@ -126,29 +123,6 @@ impl PlatformService {
     }
 }
 
-operation! {
-    "federation.set" Put "/v1/orgs/{org}/federation"
-    "Trust workloads that another system vouches for, without giving them a password"
-    struct SetFederation {
-        #[serde(default)]
-        #[schemars(description = "The rule to change; leave out to add one")]
-        id: Option<String>,
-        #[schemars(description = "Address of the OpenID Connect issuer")]
-        issuer: String,
-        audience: String,
-        #[schemars(description = "Who is trusted, such as 'repo:acme/app:*'")]
-        subject: String,
-        #[serde(default)]
-        required_claims: BTreeMap<String, String>,
-        #[serde(default)]
-        repo: Option<String>,
-        permissions: Permissions,
-        #[serde(default)]
-        write_paths: Vec<RepoPath>,
-    }
-    org AdminOrg => FederationPolicy
-}
-
 impl Run for SetFederation {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<FederationPolicy, PlatformError> {
         cx.service.settings().egress.check_url(&self.issuer)?;
@@ -199,24 +173,11 @@ impl Run for SetFederation {
     }
 }
 
-operation! {
-    "federation.list" Get "/v1/orgs/{org}/federation" "List trusted outside workloads"
-    struct ListFederation {}
-    org AdminOrg => Vec<FederationPolicy>
-}
-
 impl Run for ListFederation {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<FederationPolicy>, PlatformError> {
         let org_id = cx.target().id.clone();
         Ok(list_policies(cx.tx, &org_id)?)
     }
-}
-
-operation! {
-    "federation.remove" Delete "/v1/orgs/{org}/federation/{id}"
-    "Stop trusting an outside workload"
-    struct RemoveFederation { id: String }
-    org AdminOrg => ()
 }
 
 impl Run for RemoveFederation {
@@ -230,21 +191,9 @@ impl Run for RemoveFederation {
     }
 }
 
-fn one_hour() -> Ttl {
-    LONGEST_TOKEN
-}
-
-public_operation! {
-    "federation.sign_in" Post "/v1/workload-tokens"
-    "Exchange an identity token from another system for a token here"
-    struct SignInWorkload {
-        #[schemars(description = "Id of the rule that trusts this workload")]
-        rule: String,
-        identity_token: String,
-        #[serde(default = "one_hour")]
-        ttl_seconds: Ttl,
-    }
-    => IssuedToken, |input, cx| {
+impl PublicRun for SignInWorkload {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<IssuedToken, PlatformError> {
+        let input = self;
         let unknown = || AuthError::ImpersonationBlocked(input.rule.clone());
         let policy = load_policy(cx.tx, &input.rule).map_err(|_| unknown())?;
         let claims = cx.service.verify_from_issuer(

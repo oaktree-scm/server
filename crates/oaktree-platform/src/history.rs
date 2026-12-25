@@ -1,41 +1,15 @@
+use crate::PlatformError;
 use crate::landing::landed_as;
 use crate::objects::is_admitted;
 use crate::operation::{Cx, Run};
 use crate::refs::resolve;
-use crate::{PlatformError, operation};
-use oaktree_core::RepoPath;
 use oaktree_crypto::ObjectId;
 use oaktree_merge::LandedChangeset;
-use oaktree_storage::Position;
-use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, HashSet};
+pub use oaktree_api::history::*;
 
 const MOST_HELD: usize = 64;
 const MOST_CHANGES: usize = 4000;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct History {
-    pub head: ObjectId,
-    pub tree: ObjectId,
-    pub changes: Vec<Position>,
-    pub older: Vec<ObjectId>,
-    pub hidden: Vec<RepoPath>,
-    pub landed: Vec<LandedChangeset>,
-}
-
-operation! {
-    "change.history" Get "/v1/repos/{org}/{repo}/history"
-    "List the changes behind a revision that you don't have yet"
-    struct ShowHistory {
-        revision: String,
-        #[serde(default)]
-        #[schemars(description = "Newest changes you already have; also tells which of them landed on this branch")]
-        have: Vec<ObjectId>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => History
-}
 
 impl Run for ShowHistory {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<History, PlatformError> {

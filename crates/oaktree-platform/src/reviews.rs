@@ -1,122 +1,29 @@
+use crate::{PlatformError, PlatformService};
 use crate::browse::{FileDiff, diff_trees};
-use crate::checks::{Check, checks_of};
+use crate::checks::checks_of;
 use crate::issues::{check_body, check_title, next_number, numbered};
 use crate::landing::{LandReport, Scales, StackLanding, Via};
-use crate::merge_queue::{QueueEntry, queue_entry};
-use crate::operation::{Cx, Page, Run, list_page};
+use crate::merge_queue::queue_entry;
 use crate::objects::vouch_for_stack;
+use crate::operation::{Cx, Page, Run, list_page};
 use crate::pipeline_spec::Trigger;
 use crate::pipelines::{Purpose, ReviewVersion, lane};
 use crate::repos::{branch_ref, require_repo};
-use crate::{PlatformError, PlatformService, operation};
-use oaktree_auth::{AgentPassport, Permissions, Subject};
+use oaktree_auth::Permissions;
 use oaktree_core::{Changeset, RepoPath};
-use oaktree_crypto::{HybridSignature, ObjectId};
+use oaktree_crypto::ObjectId;
 use oaktree_derive::TreeStager;
 use oaktree_merge::{LandedChangeset, base_of, touched_paths};
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
 use std::ops::ControlFlow;
+pub use oaktree_api::reviews::*;
 
 const REVIEWS: &str = "repo.reviews";
 const COMMENTS: &str = "repo.review_comments";
 const VERDICTS: &str = "repo.verdicts";
 const REVIEWED: &str = "repo.reviewed_changes";
 const PROPOSED: &str = "repo.proposed_changes";
-pub const VERDICT_DOMAIN: &[u8] = b"oaktree.review.verdict.v2";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewState {
-    Draft,
-    Open,
-    Landed,
-    Closed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Iteration {
-    pub changes: Vec<ObjectId>,
-    pub added_at_ns: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Review {
-    pub number: u64,
-    pub title: String,
-    pub description: String,
-    pub author: String,
-    pub sponsor: String,
-    pub by_agent: bool,
-    pub branch: String,
-    pub state: ReviewState,
-    pub iterations: Vec<Iteration>,
-    pub reviewers: BTreeSet<String>,
-    pub comments: u64,
-    pub landed: Vec<LandedChangeset>,
-    pub created_at_ns: i64,
-    pub updated_at_ns: i64,
-}
-
-impl Review {
-    pub fn latest(&self) -> Result<&Iteration, PlatformError> {
-        self.iterations
-            .last()
-            .ok_or_else(|| PlatformError::Conflict("this review has no changes".to_string()))
-    }
-
-    pub fn head(&self) -> Result<ObjectId, PlatformError> {
-        self.latest()?
-            .changes
-            .last()
-            .copied()
-            .ok_or_else(|| PlatformError::Conflict("this review has no changes".to_string()))
-    }
-
-    fn iteration(&self, number: usize) -> Result<&Iteration, PlatformError> {
-        number
-            .checked_sub(1)
-            .and_then(|index| self.iterations.get(index))
-            .ok_or_else(|| PlatformError::NotFound(format!("version {number} of this review")))
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReviewComment {
-    pub id: u64,
-    pub author: String,
-    pub body: String,
-    pub path: Option<RepoPath>,
-    pub line: Option<usize>,
-    pub reply_to: Option<u64>,
-    pub on_change: ObjectId,
-    pub resolved_by: Option<String>,
-    pub created_at_ns: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum VerdictKind {
-    Approve,
-    RequestChanges,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Verdict {
-    pub reviewer: String,
-    pub subject: Subject,
-    pub agent: Option<AgentPassport>,
-    pub is_person: bool,
-    pub kind: VerdictKind,
-    pub head: ObjectId,
-    pub branch: String,
-    pub note: String,
-    pub signature: Option<HybridSignature>,
-    pub given_at_ns: i64,
-}
 
 pub fn load_review(
     tx: &mut Transaction,
@@ -242,27 +149,6 @@ pub fn review_of_change(
     Ok(tx.get(REVIEWED, &format!("{repo_id}/{}", change.to_hex()))?)
 }
 
-pub fn verdict_signing_bytes(
-    repo_id: &str,
-    number: u64,
-    branch: &str,
-    head: &ObjectId,
-    kind: VerdictKind,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(96);
-    for text in [repo_id, branch] {
-        out.extend_from_slice(text.as_bytes());
-        out.push(0);
-    }
-    out.extend_from_slice(&number.to_le_bytes());
-    out.extend_from_slice(head.as_bytes());
-    out.push(match kind {
-        VerdictKind::Approve => 1,
-        VerdictKind::RequestChanges => 2,
-    });
-    out
-}
-
 pub fn admit_changes<O>(cx: &mut Cx<'_, O>, changes: &[ObjectId]) -> Result<(), PlatformError>
 where
     O: crate::operation::Operation<Scope = oaktree_auth::RepoRef>,
@@ -305,26 +191,6 @@ where
     };
     cx.service.start_review_runs(cx.tx, &version)?;
     Ok(())
-}
-
-operation! {
-    "review.create" Post "/v1/repos/{org}/{repo}/reviews" "Ask for a review of uploaded changes"
-    struct CreateReview {
-        title: String,
-        #[serde(default)]
-        description: String,
-        branch: String,
-        #[schemars(description = "Change ids, oldest first")]
-        changes: Vec<ObjectId>,
-        #[serde(default)]
-        reviewers: BTreeSet<String>,
-        #[serde(default)]
-        draft: bool,
-        #[serde(default)]
-        #[schemars(description = "Open it even if one of your reviews has some of these changes")]
-        separate: bool,
-    }
-    repo Review => Review
 }
 
 impl Run for CreateReview {
@@ -376,28 +242,6 @@ impl Run for CreateReview {
         start_runs(cx, &review)?;
         Ok(review)
     }
-}
-
-operation! {
-    "review.update" Patch "/v1/repos/{org}/{repo}/reviews/{number}"
-    "Upload a new version of a review, edit it, close it or reopen it"
-    struct UpdateReview {
-        number: u64,
-        #[serde(default)]
-        #[schemars(description = "The new version's change ids, oldest first")]
-        changes: Option<Vec<ObjectId>>,
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        description: Option<String>,
-        #[serde(default)]
-        branch: Option<String>,
-        #[serde(default)]
-        reviewers: Option<BTreeSet<String>>,
-        #[serde(default)]
-        state: Option<ReviewState>,
-    }
-    repo Review => Review
 }
 
 impl Run for UpdateReview {
@@ -482,13 +326,6 @@ impl Run for UpdateReview {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WeighedVerdict {
-    #[serde(flatten)]
-    pub verdict: Verdict,
-    pub does_not_count: Option<String>,
-}
-
 fn weigh<O>(cx: &mut Cx<'_, O>, review: &Review, given: Vec<Verdict>) -> Result<Vec<WeighedVerdict>, PlatformError>
 where
     O: crate::operation::Operation<Scope = oaktree_auth::RepoRef>,
@@ -513,22 +350,6 @@ where
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReviewDetail {
-    pub review: Review,
-    pub verdicts: Vec<WeighedVerdict>,
-    pub checks: Vec<Check>,
-    pub open_comments: usize,
-    pub queue: Option<QueueEntry>,
-}
-
-operation! {
-    "review.get" Get "/v1/repos/{org}/{repo}/reviews/{number}"
-    "Show a review with its verdicts and checks"
-    struct GetReview { number: u64 }
-    repo ReadRepo => ReviewDetail
-}
-
 impl Run for GetReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ReviewDetail, PlatformError> {
         let repo_id = cx.target().id.clone();
@@ -542,23 +363,6 @@ impl Run for GetReview {
             review,
         })
     }
-}
-
-operation! {
-    "review.list" Get "/v1/repos/{org}/{repo}/reviews" "List reviews"
-    struct ListReviews {
-        #[serde(default)]
-        state: Option<ReviewState>,
-        #[serde(default)]
-        author: Option<String>,
-        #[serde(default)]
-        reviewer: Option<String>,
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Page<Review>
 }
 
 impl Run for ListReviews {
@@ -579,21 +383,6 @@ impl Run for ListReviews {
     }
 }
 
-operation! {
-    "review.diff" Get "/v1/repos/{org}/{repo}/reviews/{number}/diff"
-    "Show what a review changes, or what changed between two of its versions"
-    struct DiffReview {
-        number: u64,
-        #[serde(default)]
-        #[schemars(description = "Compare with this earlier version instead of the base")]
-        from_version: Option<usize>,
-        #[serde(default)]
-        #[schemars(description = "The version to show; the latest if left out")]
-        to_version: Option<usize>,
-    }
-    repo ReadRepo => Vec<FileDiff>
-}
-
 impl Run for DiffReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<FileDiff>, PlatformError> {
         let repo_id = cx.target().id.clone();
@@ -611,22 +400,6 @@ impl Run for DiffReview {
         };
         diff_trees(cx.service, cx.permit, base.as_ref(), Some(head), &[])
     }
-}
-
-operation! {
-    "review.comment" Post "/v1/repos/{org}/{repo}/reviews/{number}/comments"
-    "Comment on a review, a file or a line"
-    struct CommentOnReview {
-        number: u64,
-        body: String,
-        #[serde(default)]
-        path: Option<RepoPath>,
-        #[serde(default)]
-        line: Option<usize>,
-        #[serde(default)]
-        reply_to: Option<u64>,
-    }
-    repo Review => ReviewComment
 }
 
 impl Run for CommentOnReview {
@@ -697,22 +470,6 @@ fn check_place(
     }))
 }
 
-operation! {
-    "review.resolve_comment" Patch "/v1/repos/{org}/{repo}/reviews/{number}/comments/{id}"
-    "Mark a comment as resolved or open again"
-    struct ResolveComment {
-        number: u64,
-        id: u64,
-        #[serde(default = "yes")]
-        resolved: bool,
-    }
-    repo Review => ReviewComment
-}
-
-fn yes() -> bool {
-    true
-}
-
 impl Run for ResolveComment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ReviewComment, PlatformError> {
         let repo_id = cx.target().id.clone();
@@ -734,19 +491,6 @@ impl Run for ResolveComment {
     }
 }
 
-operation! {
-    "review.list_comments" Get "/v1/repos/{org}/{repo}/reviews/{number}/comments"
-    "Read the comments on a review"
-    struct ListReviewComments {
-        number: u64,
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Page<ReviewComment>
-}
-
 impl Run for ListReviewComments {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<ReviewComment>, PlatformError> {
         let prefix = format!("{}/", numbered(&cx.target().id, self.number));
@@ -760,22 +504,6 @@ impl Run for ListReviewComments {
             |comment: &ReviewComment| comment.path.as_ref().is_none_or(|p| permit.can_read(p)),
         )
     }
-}
-
-operation! {
-    "review.verdict" Post "/v1/repos/{org}/{repo}/reviews/{number}/verdict"
-    "Approve a review or ask for changes"
-    struct GiveVerdict {
-        number: u64,
-        verdict: VerdictKind,
-        #[schemars(description = "The newest change you looked at")]
-        head: ObjectId,
-        #[serde(default)]
-        note: String,
-        #[serde(default)]
-        signature: Option<HybridSignature>,
-    }
-    repo Approve => WeighedVerdict
 }
 
 impl Run for GiveVerdict {
@@ -842,13 +570,6 @@ impl Run for GiveVerdict {
             .pop()
             .ok_or_else(|| PlatformError::NotFound("the verdict".to_string()))
     }
-}
-
-operation! {
-    "review.land" Post "/v1/repos/{org}/{repo}/reviews/{number}/land"
-    "Land an approved review"
-    struct LandReview { number: u64 }
-    repo Land => LandReport, ByItself
 }
 
 impl Run for LandReview {

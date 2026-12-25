@@ -44,6 +44,8 @@ pub enum ServerError {
     #[error(transparent)]
     Crypto(#[from] oaktree_crypto::CryptoError),
     #[error(transparent)]
+    Api(#[from] oaktree_api::ApiError),
+    #[error(transparent)]
     Platform(#[from] oaktree_platform::PlatformError),
     #[error(transparent)]
     Storage(#[from] oaktree_storage::StorageError),

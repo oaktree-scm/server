@@ -2,22 +2,18 @@ use crate::PlatformError;
 use crate::orgs::{Fleet, Org, Role, load_fleet, load_member, load_org, team_role, teams_of};
 use crate::repos::{Repo, Visibility, load_repo};
 use oaktree_auth::{
-    AuthError, CapabilityToken, Directory, Grant, Identity, OrgName, OrgRef, Permissions, RepoName, RepoRef,
-    Subject, load_account, load_installation, load_policy,
+    AuthError, CapabilityToken, Directory, Grant, Identity, OrgName, OrgRef, Permissions, RepoName,
+    RepoRef, Subject, load_account, load_installation, load_policy,
 };
-use oaktree_core::{RepoPath, has_hidden_chars, validate_clean_text};
+use oaktree_core::{RepoPath, validate_clean_text};
 use oaktree_storage::Transaction;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+pub use oaktree_api::directory::*;
 
 const NAMES: &str = "sys.names";
 const REPO_NAMES: &str = "sys.repo_names";
-const LONGEST_SHOWN_NAME: usize = 200;
 const LONGEST_NOTE: usize = 4000;
-const RESERVED: [&str; 12] = [
-    "admin", "api", "auth", "health", "mcp", "oak", "oaktree", "platform", "root", "system", "v1",
-    "v2",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameEntry {
@@ -25,38 +21,8 @@ pub struct NameEntry {
     pub forwarded: bool,
 }
 
-pub fn check_shown_name(name: &str) -> Result<(), PlatformError> {
-    let is_plain = !has_hidden_chars(name) && !name.trim().is_empty();
-    if is_plain && name.len() <= LONGEST_SHOWN_NAME {
-        return Ok(());
-    }
-    Err(PlatformError::Validation(format!(
-        "a name needs 1 to {LONGEST_SHOWN_NAME} letters, on one line and without hidden characters"
-    )))
-}
-
 pub fn check_note(text: &str) -> Result<(), PlatformError> {
     validate_clean_text(text, LONGEST_NOTE)?;
-    Ok(())
-}
-
-pub fn validate_slug(slug: &str) -> Result<(), PlatformError> {
-    let shaped = !slug.is_empty()
-        && slug.len() <= 100
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
-        && slug.as_bytes()[0].is_ascii_alphanumeric()
-        && !slug.ends_with('.');
-    if !shaped {
-        return Err(PlatformError::Validation(format!(
-            "'{slug}' is not a valid name: use lowercase letters, digits, '-', '_' or '.', \
-             starting with a letter or digit"
-        )));
-    }
-    if RESERVED.contains(&slug) {
-        return Err(PlatformError::Validation(format!("the name '{slug}' is reserved")));
-    }
     Ok(())
 }
 

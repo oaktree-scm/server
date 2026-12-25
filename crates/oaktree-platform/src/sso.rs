@@ -1,23 +1,23 @@
+use crate::{PlatformError, PlatformService};
 use crate::directory::{check_shown_name, find_org, validate_slug};
-use crate::operation::{Cx, Run};
+use crate::operation::{Cx, PublicCx, PublicRun, Run};
 use crate::orgs::{Member, Org, Role, enroll_member, load_member, require_org};
 use crate::secrets::{open_own_secret, store_own_secret};
-use crate::{PlatformError, PlatformService, operation, public_operation};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oaktree_auth::{
     Account, AccountKind, AuthError, Narrowing, OrgName, Permissions, Ttl, active_account,
-    approve_device_login, find_device_login, link_account, linked_account, load_account,
-    random_id, save_account,
+    approve_device_login, find_device_login, link_account, linked_account, load_account, random_id,
+    save_account,
 };
 use oaktree_crypto::{HashDomain, hash_domain, sha256};
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use url::Url;
 use url::form_urlencoded::Serializer;
+pub use oaktree_api::sso::*;
 
 const CONNECTIONS: &str = "sys.sso_connections";
 const WAITING: &str = "sys.sso_waiting";
@@ -26,20 +26,6 @@ const TIME_TO_SIGN_IN: Ttl = Ttl::minutes(10);
 const LONGEST_SESSION: Ttl = Ttl::days(30);
 const ISSUER_GOOD_FOR: Ttl = Ttl::hours(12);
 pub const CALLBACK_PATH: &str = "/v1/sso/callback";
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Connection {
-    pub issuer: String,
-    pub client_id: String,
-    #[schemars(description = "Role that new people get")]
-    pub role: Role,
-    #[schemars(description = "How long a machine stays signed in")]
-    pub session_seconds: Ttl,
-    #[schemars(description = "Email domains that may sign in; any if empty")]
-    pub domains: Vec<String>,
-    #[schemars(description = "Accept addresses the provider doesn't say it verified")]
-    pub trust_email: bool,
-}
 
 #[derive(Serialize, Deserialize)]
 struct Asked {
@@ -79,37 +65,6 @@ fn in_time(expires_at_ns: i64, now_ns: i64) -> Result<(), PlatformError> {
     }
 }
 
-operation! {
-    "sso.set" Put "/v1/orgs/{org}/sso"
-    "Let people sign in through your company's identity provider"
-    struct SetSso {
-        #[schemars(description = "Address of the OpenID Connect provider")]
-        issuer: String,
-        client_id: String,
-        #[serde(default)]
-        #[schemars(description = "Leave out to keep the one already stored")]
-        client_secret: Option<String>,
-        #[serde(default = "read_role")]
-        role: Role,
-        #[serde(default = "one_day")]
-        session_seconds: Ttl,
-        #[serde(default)]
-        domains: Vec<String>,
-        #[serde(default)]
-        #[schemars(description = "Accept addresses the provider doesn't say it verified")]
-        trust_email: bool,
-    }
-    org AdminOrg => Connection, Secret
-}
-
-fn read_role() -> Role {
-    Role::Read
-}
-
-fn one_day() -> Ttl {
-    Ttl::hours(24)
-}
-
 impl Run for SetSso {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Connection, PlatformError> {
         cx.service.settings().egress.check_url(&self.issuer)?;
@@ -136,24 +91,11 @@ impl Run for SetSso {
     }
 }
 
-operation! {
-    "sso.get" Get "/v1/orgs/{org}/sso" "Show how people sign in through your company"
-    struct GetSso {}
-    org AdminOrg => Option<Connection>
-}
-
 impl Run for GetSso {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Option<Connection>, PlatformError> {
         let org_id = cx.target().id.clone();
         Ok(cx.tx.get(CONNECTIONS, &org_id)?)
     }
-}
-
-operation! {
-    "sso.remove" Delete "/v1/orgs/{org}/sso"
-    "Turn company sign-in off; accounts it opened can no longer sign in"
-    struct RemoveSso {}
-    org AdminOrg => ()
 }
 
 impl Run for RemoveSso {
@@ -169,21 +111,9 @@ fn connection_of(tx: &mut Transaction, org: &Org) -> Result<Connection, Platform
         .ok_or_else(|| PlatformError::NotFound(format!("company sign-in for '{}'", org.slug)))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct SignInPage {
-    #[schemars(description = "Open this in a browser")]
-    pub url: String,
-    pub expires_at_ns: i64,
-}
-
-public_operation! {
-    "sso.start" Post "/v1/sso/start"
-    "Get the address where a person signs in, to approve a machine that shows a code"
-    struct StartSso {
-        org: String,
-        user_code: String,
-    }
-    => SignInPage, |input, cx| {
+impl PublicRun for StartSso {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<SignInPage, PlatformError> {
+        let input = self;
         let org = find_org(cx.tx, OrgName(&input.org))?;
         let connection = connection_of(cx.tx, &org)?;
         find_device_login(cx.tx, &input.user_code, cx.now_ns)?;
@@ -227,28 +157,14 @@ fn callback(service: &PlatformService) -> Result<String, PlatformError> {
         .into())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct AskToConfirm {
-    pub account: String,
-    pub label: String,
-    #[schemars(description = "The person must see this same code on the machine")]
-    pub user_code: String,
-    pub confirm: String,
-}
-
 #[derive(Deserialize)]
 struct TokenReply {
     id_token: String,
 }
 
-public_operation! {
-    "sso.finish" Post "/v1/sso/finish"
-    "Hand over what the identity provider sent back"
-    struct FinishSso {
-        state: String,
-        code: String,
-    }
-    => AskToConfirm, |input, cx| {
+impl PublicRun for FinishSso {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<AskToConfirm, PlatformError> {
+        let input = self;
         let asked: Asked = take(cx.tx, &input.state)?;
         in_time(asked.expires_at_ns, cx.now_ns)?;
         let org = require_org(cx.tx, &asked.org_id)?;
@@ -397,11 +313,9 @@ fn account_for(
     Ok(account)
 }
 
-public_operation! {
-    "sso.confirm" Post "/v1/sso/confirm"
-    "Approve the machine, after the person checked that it shows the same code"
-    struct ConfirmSso { confirm: String }
-    => (), |input, cx| {
+impl PublicRun for ConfirmSso {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<(), PlatformError> {
+        let input = self;
         let answered: Answered = take(cx.tx, &input.confirm)?;
         in_time(answered.expires_at_ns, cx.now_ns)?;
         let org = require_org(cx.tx, &answered.org_id)?;

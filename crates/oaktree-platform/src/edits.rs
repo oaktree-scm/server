@@ -1,9 +1,9 @@
-use crate::landing::{LandReport, StackLanding, Via};
+use crate::{PlatformError, PlatformService};
+use crate::landing::{StackLanding, Via};
 use crate::objects::{add_to_pool, vouch_for_stack};
 use crate::operation::{Cx, Operation, Run};
 use crate::refs::resolve;
 use crate::repos::{Repo, branch_ref, require_repo};
-use crate::{PlatformError, PlatformService, operation};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use oaktree_auth::{Permissions, RepoRef, require_signature};
@@ -15,53 +15,8 @@ use oaktree_merge::{
     rebase_changeset_stack, touched_paths,
 };
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum EditReport {
-    Created {
-        changes: Vec<ObjectId>,
-        landing: Option<Box<LandReport>>,
-    },
-    Conflicted {
-        conflicts: Vec<PathConflict>,
-    },
-    NothingToDo,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
-pub enum FileEdit {
-    Write {
-        path: RepoPath,
-        content: String,
-        #[serde(default)]
-        #[schemars(description = "Set when the content is base64 instead of plain text")]
-        base64: bool,
-        #[serde(default)]
-        executable: Option<bool>,
-    },
-    Replace {
-        path: RepoPath,
-        #[schemars(description = "Text that appears exactly once in the file")]
-        old: String,
-        new: String,
-    },
-    Move {
-        from: RepoPath,
-        to: RepoPath,
-    },
-    Copy {
-        from: RepoPath,
-        to: RepoPath,
-    },
-    Delete {
-        path: RepoPath,
-    },
-}
+pub use oaktree_api::edits::*;
 
 struct NewChange<'a> {
     repo: &'a Repo,
@@ -224,125 +179,104 @@ impl Base {
     }
 }
 
-operation! {
-    "change.commit" Post "/v1/repos/{org}/{repo}/commits"
-    "Make a change without a working copy; land it or put it in a review"
-    struct CommitFiles {
-        message: String,
-        edits: Vec<FileEdit>,
-        #[serde(default)]
-        #[schemars(description = "The default branch if left out")]
-        branch: Option<String>,
-        #[serde(default)]
-        #[schemars(description = "Build on this change instead of the branch's newest one")]
-        base: Option<ObjectId>,
-        #[serde(default)]
-        #[schemars(description = "Land it right away")]
-        land: bool,
-    }
-    repo WriteRepo => EditReport, ByItself
-}
-
-impl CommitFiles {
-    fn mutations(
-        &self,
-        cx: &Cx<'_, Self>,
-        tree: Option<&ObjectId>,
-    ) -> Result<BTreeMap<RepoPath, FileMutation>, PlatformError> {
-        let cas = cx.service.cas();
-        let stager = TreeStager::new(cas);
-        let mut mutations: BTreeMap<RepoPath, FileMutation> = BTreeMap::new();
-        let current = |mutations: &BTreeMap<RepoPath, FileMutation>, path: &RepoPath| {
-            cx.permit.check_readable(path)?;
-            let held = match mutations.get(path) {
-                Some(mutation) => mutation.file_entry(),
-                None => stager
-                    .file_at(tree, path)?
-                    .map(|file| (file.blob_id, file.mode, file.size)),
-            };
-            held.ok_or_else(|| PlatformError::NotFound(format!("file '{path}'")))
+fn mutations(
+    wanted: &CommitFiles,
+    cx: &Cx<'_, CommitFiles>,
+    tree: Option<&ObjectId>,
+) -> Result<BTreeMap<RepoPath, FileMutation>, PlatformError> {
+    let cas = cx.service.cas();
+    let stager = TreeStager::new(cas);
+    let mut mutations: BTreeMap<RepoPath, FileMutation> = BTreeMap::new();
+    let current = |mutations: &BTreeMap<RepoPath, FileMutation>, path: &RepoPath| {
+        cx.permit.check_readable(path)?;
+        let held = match mutations.get(path) {
+            Some(mutation) => mutation.file_entry(),
+            None => stager
+                .file_at(tree, path)?
+                .map(|file| (file.blob_id, file.mode, file.size)),
         };
-        let upsert = |bytes: &[u8], mode: FileMode| -> Result<FileMutation, PlatformError> {
-            Ok(FileMutation::Upsert {
-                blob_id: cas.put_blob_bytes(bytes)?,
-                mode,
-                size: bytes.len() as u64,
-            })
-        };
-        for edit in &self.edits {
-            match edit {
-                FileEdit::Write {
-                    path,
-                    content,
-                    base64,
-                    executable,
-                } => {
-                    let bytes = if *base64 {
-                        STANDARD.decode(content).map_err(|e| {
-                            PlatformError::Validation(format!("'{path}' is not base64: {e}"))
-                        })?
-                    } else {
-                        content.clone().into_bytes()
-                    };
-                    let mode = match executable {
-                        Some(true) => FileMode::Executable,
-                        Some(false) => FileMode::Regular,
-                        None => stager
-                            .file_at(tree, path)?
-                            .map(|file| file.mode)
-                            .filter(|mode| *mode != FileMode::Symlink)
-                            .unwrap_or(FileMode::Regular),
-                    };
-                    mutations.insert(path.clone(), upsert(&bytes, mode)?);
+        held.ok_or_else(|| PlatformError::NotFound(format!("file '{path}'")))
+    };
+    let upsert = |bytes: &[u8], mode: FileMode| -> Result<FileMutation, PlatformError> {
+        Ok(FileMutation::Upsert {
+            blob_id: cas.put_blob_bytes(bytes)?,
+            mode,
+            size: bytes.len() as u64,
+        })
+    };
+    for edit in &wanted.edits {
+        match edit {
+            FileEdit::Write {
+                path,
+                content,
+                base64,
+                executable,
+            } => {
+                let bytes = if *base64 {
+                    STANDARD.decode(content).map_err(|e| {
+                        PlatformError::Validation(format!("'{path}' is not base64: {e}"))
+                    })?
+                } else {
+                    content.clone().into_bytes()
+                };
+                let mode = match executable {
+                    Some(true) => FileMode::Executable,
+                    Some(false) => FileMode::Regular,
+                    None => stager
+                        .file_at(tree, path)?
+                        .map(|file| file.mode)
+                        .filter(|mode| *mode != FileMode::Symlink)
+                        .unwrap_or(FileMode::Regular),
+                };
+                mutations.insert(path.clone(), upsert(&bytes, mode)?);
+            }
+            FileEdit::Replace { path, old, new } => {
+                let (blob_id, mode, _) = current(&mutations, path)?;
+                let text = String::from_utf8(cas.get_blob_bytes(&blob_id)?)
+                    .map_err(|_| PlatformError::Validation(format!("'{path}' is not text")))?;
+                let count = text.matches(old.as_str()).count();
+                if old.is_empty() || count != 1 {
+                    return Err(PlatformError::Conflict(format!(
+                        "the text to replace appears {count} times in '{path}', not once"
+                    )));
                 }
-                FileEdit::Replace { path, old, new } => {
-                    let (blob_id, mode, _) = current(&mutations, path)?;
-                    let text = String::from_utf8(cas.get_blob_bytes(&blob_id)?)
-                        .map_err(|_| PlatformError::Validation(format!("'{path}' is not text")))?;
-                    let count = text.matches(old.as_str()).count();
-                    if old.is_empty() || count != 1 {
-                        return Err(PlatformError::Conflict(format!(
-                            "the text to replace appears {count} times in '{path}', not once"
-                        )));
-                    }
-                    let text = text.replacen(old.as_str(), new, 1);
-                    mutations.insert(path.clone(), upsert(text.as_bytes(), mode)?);
+                let text = text.replacen(old.as_str(), new, 1);
+                mutations.insert(path.clone(), upsert(text.as_bytes(), mode)?);
+            }
+            FileEdit::Move { from, to } | FileEdit::Copy { from, to } => {
+                let (blob_id, mode, size) = current(&mutations, from)?;
+                if current(&mutations, to).is_ok() {
+                    return Err(PlatformError::Conflict(format!(
+                        "'{to}' already exists; delete it first"
+                    )));
                 }
-                FileEdit::Move { from, to } | FileEdit::Copy { from, to } => {
-                    let (blob_id, mode, size) = current(&mutations, from)?;
-                    if current(&mutations, to).is_ok() {
-                        return Err(PlatformError::Conflict(format!(
-                            "'{to}' already exists; delete it first"
-                        )));
-                    }
-                    mutations.insert(
-                        to.clone(),
-                        FileMutation::Copy {
-                            source: from.clone(),
-                            blob_id,
-                            mode,
-                            size,
-                        },
-                    );
-                    if matches!(edit, FileEdit::Move { .. }) {
-                        mutations.insert(from.clone(), FileMutation::Delete);
-                    }
-                }
-                FileEdit::Delete { path } => {
-                    current(&mutations, path)?;
-                    mutations.insert(path.clone(), FileMutation::Delete);
+                mutations.insert(
+                    to.clone(),
+                    FileMutation::Copy {
+                        source: from.clone(),
+                        blob_id,
+                        mode,
+                        size,
+                    },
+                );
+                if matches!(edit, FileEdit::Move { .. }) {
+                    mutations.insert(from.clone(), FileMutation::Delete);
                 }
             }
-        }
-        let mut wanted = BTreeMap::new();
-        for (path, mutation) in mutations {
-            let before = stager.file_at(tree, &path)?.map(|f| (f.blob_id, f.mode, f.size));
-            if before != mutation.file_entry() {
-                wanted.insert(path, mutation);
+            FileEdit::Delete { path } => {
+                current(&mutations, path)?;
+                mutations.insert(path.clone(), FileMutation::Delete);
             }
         }
-        Ok(wanted)
     }
+    let mut wanted = BTreeMap::new();
+    for (path, mutation) in mutations {
+        let before = stager.file_at(tree, &path)?.map(|f| (f.blob_id, f.mode, f.size));
+        if before != mutation.file_entry() {
+            wanted.insert(path, mutation);
+        }
+    }
+    Ok(wanted)
 }
 
 impl Run for CommitFiles {
@@ -357,7 +291,7 @@ impl Run for CommitFiles {
             Some(parent) => Some(cx.service.engine().derive_tree_manifest(parent)?),
             None => None,
         };
-        let mutations = self.mutations(cx, tree.as_ref())?;
+        let mutations = mutations(self, cx, tree.as_ref())?;
         if mutations.is_empty() {
             return Ok(EditReport::NothingToDo);
         }
@@ -408,21 +342,6 @@ where
     }
 }
 
-operation! {
-    "change.revert" Post "/v1/repos/{org}/{repo}/reverts"
-    "Undo an earlier change on a branch with a new change"
-    struct RevertChange {
-        change: String,
-        #[serde(default)]
-        branch: Option<String>,
-        #[serde(default)]
-        message: Option<String>,
-        #[serde(default)]
-        land: bool,
-    }
-    repo WriteRepo => EditReport, ByItself
-}
-
 impl Run for RevertChange {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<EditReport, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
@@ -455,18 +374,6 @@ impl Run for RevertChange {
     }
 }
 
-operation! {
-    "change.pick" Post "/v1/repos/{org}/{repo}/picks"
-    "Apply an existing change to another branch"
-    struct PickChange {
-        change: String,
-        branch: String,
-        #[serde(default)]
-        land: bool,
-    }
-    repo WriteRepo => EditReport, ByItself
-}
-
 impl Run for PickChange {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<EditReport, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
@@ -495,19 +402,6 @@ impl Run for PickChange {
         };
         publish_merge(cx, outcome, new)
     }
-}
-
-operation! {
-    "change.merge" Post "/v1/repos/{org}/{repo}/merges" "Merge one branch or change into a branch"
-    struct MergeChange {
-        from: String,
-        into: String,
-        #[serde(default)]
-        message: Option<String>,
-        #[serde(default)]
-        land: bool,
-    }
-    repo WriteRepo => EditReport, ByItself
 }
 
 impl Run for MergeChange {
@@ -549,18 +443,6 @@ impl Run for MergeChange {
         };
         publish_merge(cx, outcome, new)
     }
-}
-
-operation! {
-    "change.rebase" Post "/v1/repos/{org}/{repo}/rebases"
-    "Rebuild uploaded changes on top of a branch, keeping their authors"
-    struct RebaseChanges {
-        #[schemars(description = "Change ids, oldest first")]
-        changes: Vec<ObjectId>,
-        #[serde(default)]
-        onto: Option<String>,
-    }
-    repo WriteRepo => EditReport, ByItself
 }
 
 impl Run for RebaseChanges {

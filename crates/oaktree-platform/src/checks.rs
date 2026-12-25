@@ -1,41 +1,9 @@
 use crate::PlatformError;
 use oaktree_crypto::ObjectId;
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+pub use oaktree_api::checks::*;
 
 const CHECKS: &str = "repo.checks";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckState {
-    Waiting,
-    Running,
-    Passed,
-    Failed,
-    Cancelled,
-    Skipped,
-}
-
-impl CheckState {
-    pub fn is_final(self) -> bool {
-        !matches!(self, Self::Waiting | Self::Running)
-    }
-
-    pub fn is_good(self) -> bool {
-        matches!(self, Self::Passed | Self::Skipped)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Check {
-    pub name: String,
-    pub state: CheckState,
-    pub run: u64,
-    #[serde(default)]
-    pub reason: Option<String>,
-    pub at_ns: i64,
-}
 
 fn place(repo_id: &str, changeset: &ObjectId, name: &str) -> String {
     format!("{repo_id}/{}/{name}", changeset.to_hex())

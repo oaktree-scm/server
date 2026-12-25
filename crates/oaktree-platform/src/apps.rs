@@ -1,17 +1,15 @@
+use crate::PlatformError;
 use crate::directory::{check_shown_name, repo_ids_by_name, validate_slug};
-use crate::operation::{Cx, Page, Run, list_page};
+use crate::operation::{Cx, Page, PublicCx, PublicRun, Run, list_page};
 use crate::orgs::require_org;
-use crate::{PlatformError, operation, public_operation};
 use oaktree_auth::{
-    App, AuthError, Installation, IssuedToken, KeyProof, Permissions, Ttl, delete_app,
-    delete_installation, list_installations, load_app, load_installation, random_id, save_app,
-    save_installation,
+    AuthError, IssuedToken, KeyProof, Permissions, delete_app, delete_installation,
+    list_installations, load_app, load_installation, random_id, save_app, save_installation,
 };
-use oaktree_core::RepoPath;
-use oaktree_crypto::HybridPublicKey;
 use oaktree_storage::Transaction;
 use serde_json::json;
 use std::collections::BTreeSet;
+pub use oaktree_api::apps::*;
 
 const MOST_KEYS: usize = 10;
 
@@ -43,22 +41,6 @@ fn own_installation(
     } else {
         Err(PlatformError::NotFound(format!("installation {id}")))
     }
-}
-
-operation! {
-    "app.set" Put "/v1/orgs/{org}/apps"
-    "Create or change an app that other organizations can install"
-    struct SetApp {
-        #[serde(default)]
-        #[schemars(description = "The app to change; leave out to create one")]
-        id: Option<String>,
-        display_name: String,
-        #[schemars(description = "Keys the app proves itself with; removing one ends its tokens")]
-        public_keys: Vec<HybridPublicKey>,
-        #[schemars(description = "The most an installation can allow it")]
-        permissions: Permissions,
-    }
-    org ManageApps => App
 }
 
 impl Run for SetApp {
@@ -104,29 +86,12 @@ impl Run for SetApp {
     }
 }
 
-operation! {
-    "app.list" Get "/v1/orgs/{org}/apps" "List the apps an organization owns"
-    struct ListApps {
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    org ManageApps => Page<App>
-}
-
 impl Run for ListApps {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<App>, PlatformError> {
         let org_id = cx.target().id.clone();
         let own = |app: &App| app.owner_org_id == org_id;
         list_page(cx.tx, oaktree_auth::APPS, "", self.after.as_deref(), self.limit, own)
     }
-}
-
-operation! {
-    "app.delete" Delete "/v1/orgs/{org}/apps/{id}" "Delete an app and end all its tokens"
-    struct DeleteApp { id: String }
-    org ManageApps => ()
 }
 
 impl Run for DeleteApp {
@@ -137,24 +102,6 @@ impl Run for DeleteApp {
         delete_app(cx.tx, &self.id)?;
         cx.emit("app.deleted", json!({ "app": self.id }))
     }
-}
-
-operation! {
-    "installation.set" Put "/v1/orgs/{org}/installations"
-    "Install an app, or change what an installed app may do"
-    struct SetInstallation {
-        app: String,
-        permissions: Permissions,
-        #[serde(default)]
-        #[schemars(description = "Repositories it may use; leave out for all")]
-        repos: Option<BTreeSet<String>>,
-        #[serde(default)]
-        #[schemars(description = "Paths it may change; any if left out")]
-        write_paths: Vec<RepoPath>,
-        #[serde(default)]
-        suspended: bool,
-    }
-    org AdminOrg => Installation
 }
 
 impl Run for SetInstallation {
@@ -194,24 +141,11 @@ impl Run for SetInstallation {
     }
 }
 
-operation! {
-    "installation.list" Get "/v1/orgs/{org}/installations" "List installed apps"
-    struct ListInstallations {}
-    org ReadOrg => Vec<Installation>
-}
-
 impl Run for ListInstallations {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<Installation>, PlatformError> {
         let org_id = cx.target().id.clone();
         Ok(list_installations(cx.tx, &org_id)?)
     }
-}
-
-operation! {
-    "installation.remove" Delete "/v1/orgs/{org}/installations/{id}"
-    "Uninstall an app and end its tokens here"
-    struct RemoveInstallation { id: String }
-    org AdminOrg => ()
 }
 
 impl Run for RemoveInstallation {
@@ -222,10 +156,6 @@ impl Run for RemoveInstallation {
         delete_installation(cx.tx, &held)?;
         cx.emit("installation.removed", json!({ "installation": self.id }))
     }
-}
-
-fn one_hour() -> Ttl {
-    Ttl::hours(1)
 }
 
 fn named_repo(
@@ -247,35 +177,13 @@ fn named_repo(
         .next())
 }
 
-public_operation! {
-    "app.sign_in" Post "/v1/app-tokens"
-    "Get a token for an installed app, using proof made with the app's key"
-    struct SignInApp {
-        proof: KeyProof,
-        #[serde(default)]
-        #[schemars(description = "Only this repository of the organization")]
-        repo: Option<String>,
-        #[serde(default = "one_hour")]
-        ttl_seconds: Ttl,
-    }
-    => IssuedToken, |input, cx| {
+impl PublicRun for SignInApp {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<IssuedToken, PlatformError> {
+        let input = self;
         let repo_id = named_repo(cx.tx, &input.proof, input.repo.as_ref())?;
         let auth = cx.service.auth();
         Ok(auth.issue_for_installation(cx.tx, &input.proof, repo_id, input.ttl_seconds, cx.now_ns)?)
     }
-}
-
-operation! {
-    "app.act_for_me" Post "/v1/app-tokens/on-behalf"
-    "Let an installed app act for you, limited to what both of you may do"
-    struct ActForMe {
-        proof: KeyProof,
-        #[serde(default)]
-        repo: Option<String>,
-        #[serde(default = "one_hour")]
-        ttl_seconds: Ttl,
-    }
-    TokenScope UseToken => IssuedToken, Secret
 }
 
 impl Run for ActForMe {

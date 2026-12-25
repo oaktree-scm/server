@@ -1,15 +1,13 @@
+use crate::PlatformError;
 use crate::archive::{TrustedServer, distrust_server, trust_server, trusted_servers};
-use crate::operation::{Cx, Operation, Page, Run, emit_as};
+use crate::operation::{Cx, Operation, Page, PublicCx, PublicRun, Run, emit_as};
 use crate::orgs::{Member, Role, enroll_member};
-use crate::{PlatformError, operation, public_operation};
 use oaktree_auth::{
     AuditEntry, AuditRecord, AuditVerification, OrgName, active_account, add_key_set, read_audit,
     verify_audit_log, write_audit,
 };
-use oaktree_crypto::{HybridPublicKey, JwkSet};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
+pub use oaktree_api::admin::*;
 
 const PLATFORM: &str = "platform";
 const SHORTEST_REASON: usize = 10;
@@ -33,30 +31,12 @@ fn audit_page<O: Operation>(
 }
 
 macro_rules! audit_operations {
-    ($list:literal $verify:literal $path:literal $verify_path:literal
-     $list_op:ident $verify_op:ident $scope:ident $action:ident, |$cx:ident| $owner:expr) => {
-        operation! {
-            $list Get $path "See who did what, oldest first"
-            struct $list_op {
-                #[serde(default)]
-                after: Option<String>,
-                #[serde(default)]
-                limit: Option<u32>,
-            }
-            $scope $action => Page<AuditEntry>
-        }
-
+    ($list_op:ident $verify_op:ident, |$cx:ident| $owner:expr) => {
         impl Run for $list_op {
             fn run(&self, $cx: &mut Cx<'_, Self>) -> Result<Page<AuditEntry>, PlatformError> {
                 let owner: String = $owner;
                 audit_page($cx, &owner, self.after.as_deref(), self.limit)
             }
-        }
-
-        operation! {
-            $verify Get $verify_path "Check that nobody changed or removed audit entries"
-            struct $verify_op {}
-            $scope $action => AuditVerification
         }
 
         impl Run for $verify_op {
@@ -68,31 +48,11 @@ macro_rules! audit_operations {
     };
 }
 
-audit_operations! {
-    "audit.repo" "audit.verify_repo"
-    "/v1/repos/{org}/{repo}/audit" "/v1/repos/{org}/{repo}/audit/verification"
-    RepoAudit VerifyRepoAudit repo ReadAudit, |cx| cx.target().id.clone()
-}
+audit_operations! { RepoAudit VerifyRepoAudit, |cx| cx.target().id.clone() }
 
-audit_operations! {
-    "audit.org" "audit.verify_org"
-    "/v1/orgs/{org}/audit" "/v1/orgs/{org}/audit/verification"
-    OrgAudit VerifyOrgAudit org ReadAudit, |cx| cx.target().id.clone()
-}
+audit_operations! { OrgAudit VerifyOrgAudit, |cx| cx.target().id.clone() }
 
-audit_operations! {
-    "audit.platform" "audit.verify_platform"
-    "/v1/admin/audit" "/v1/admin/audit/verification"
-    PlatformAudit VerifyPlatformAudit PlatformScope AdminPlatform, |cx| PLATFORM.to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct KeySetView {
-    pub id: u64,
-    pub created_at_ns: i64,
-    pub distrusted: bool,
-    pub signer: HybridPublicKey,
-}
+audit_operations! { PlatformAudit VerifyPlatformAudit, |cx| PLATFORM.to_string() }
 
 fn key_sets<O: Operation>(cx: &Cx<'_, O>) -> Vec<KeySetView> {
     let sets = cx.service.keys().sets();
@@ -106,27 +66,10 @@ fn key_sets<O: Operation>(cx: &Cx<'_, O>) -> Vec<KeySetView> {
         .collect()
 }
 
-operation! {
-    "keys.list" Get "/v1/admin/keys" "List this server's own keys"
-    struct ListKeySets {}
-    PlatformScope AdminPlatform => Vec<KeySetView>
-}
-
 impl Run for ListKeySets {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<KeySetView>, PlatformError> {
         Ok(key_sets(cx))
     }
-}
-
-operation! {
-    "keys.rotate" Post "/v1/admin/keys"
-    "Start using new server keys; every server picks them up within seconds"
-    struct RotateKeys {
-        #[serde(default)]
-        #[schemars(description = "The old keys leaked: reject everything they signed")]
-        distrust_older: bool,
-    }
-    PlatformScope AdminPlatform => u64
 }
 
 impl Run for RotateKeys {
@@ -134,16 +77,6 @@ impl Run for RotateKeys {
         let root = cx.service.root_key();
         Ok(add_key_set(cx.tx, root, self.distrust_older, cx.now_ns)?.id)
     }
-}
-
-operation! {
-    "server.trust" Put "/v1/admin/trusted-servers"
-    "Accept repository archives made by another server"
-    struct TrustServer {
-        name: String,
-        public_key: HybridPublicKey,
-    }
-    PlatformScope AdminPlatform => TrustedServer
 }
 
 impl Run for TrustServer {
@@ -157,41 +90,16 @@ impl Run for TrustServer {
     }
 }
 
-operation! {
-    "server.distrust" Delete "/v1/admin/trusted-servers/{key_id}"
-    "Stop accepting archives made by another server"
-    struct DistrustServer { key_id: String }
-    PlatformScope AdminPlatform => ()
-}
-
 impl Run for DistrustServer {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
         distrust_server(cx.tx, &self.key_id)
     }
 }
 
-operation! {
-    "server.trusted" Get "/v1/admin/trusted-servers" "List the servers whose archives are accepted"
-    struct ListTrustedServers {}
-    PlatformScope AdminPlatform => Vec<TrustedServer>
-}
-
 impl Run for ListTrustedServers {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<TrustedServer>, PlatformError> {
         trusted_servers(cx.tx)
     }
-}
-
-operation! {
-    "org.recover" Post "/v1/admin/orgs/{org}/owner"
-    "Give an organization that lost all its owners a new one"
-    struct RecoverOrg {
-        org: String,
-        account: String,
-        #[schemars(description = "Recorded where the organization's owners can see it")]
-        reason: String,
-    }
-    PlatformScope AdminPlatform => Member
 }
 
 impl Run for RecoverOrg {
@@ -229,21 +137,9 @@ impl Run for RecoverOrg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct ServerInfo {
-    pub version: String,
-    pub public_url: String,
-    pub open_sign_up: bool,
-    #[schemars(description = "Keys that sign changes, releases and archives made here")]
-    pub signing_keys: Vec<HybridPublicKey>,
-    #[schemars(description = "Keys that sign identity tokens for jobs")]
-    pub token_keys: JwkSet,
-}
-
-public_operation! {
-    "server.info" Get "/v1/server" "Show this server's version and public keys"
-    struct ShowServer {}
-    => ServerInfo, |_input, cx| {
+impl PublicRun for ShowServer {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<ServerInfo, PlatformError> {
+        let _input = self;
         let keys = cx.service.keys();
         let settings = cx.service.settings();
         Ok(ServerInfo {

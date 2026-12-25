@@ -1,12 +1,11 @@
 use crate::buffers::{Buffers, Hold};
+use crate::config::Config;
 use crate::metrics::{Metrics, method_name};
-use crate::tls::Certificates;
-use crate::traces::Traces;
 use crate::now_ns;
 use crate::seats::{Seat, Seats, neighborhood};
+use crate::tls::Certificates;
+use crate::traces::Traces;
 use crate::watch::Hub;
-use crate::config::Config;
-use oaktree_cluster::Cluster;
 use axum::Json;
 use axum::body::{Body, HttpBody};
 use axum::extract::{MatchedPath, Request, State};
@@ -14,16 +13,16 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::FutureExt;
-use http::request::Parts;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
+use http::request::Parts;
 use http_body_util::BodyExt;
+use oaktree_api::ApiError;
 use oaktree_auth::{AuthError, Caller, Presented, random_id};
-use oaktree_platform::operation::Options;
+use oaktree_cluster::Cluster;
 use oaktree_platform::{ErrorKind, PlatformError, PlatformService};
+use oaktree_platform::operation::Options;
+use oaktree_protocol::{DRY_RUN, ErrorBody, Failure, IDEMPOTENCY_KEY, PROOF};
 use oaktree_storage::freshness::Since;
-use oaktree_protocol::{
-    DRY_RUN, ErrorBody, Failure, IDEMPOTENCY_KEY, PROOF,
-};
 use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -179,6 +178,12 @@ impl Refusal {
         let mut refusal = Self::new(kind, message);
         refusal.failure.retry_after_ms = Some(retry_after_ms);
         refusal
+    }
+}
+
+impl From<ApiError> for Refusal {
+    fn from(error: ApiError) -> Self {
+        PlatformError::from(error).into()
     }
 }
 

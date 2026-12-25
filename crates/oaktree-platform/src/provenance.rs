@@ -1,23 +1,15 @@
+use crate::{PlatformError, PlatformService};
 use crate::job_cache::JobPlace;
 use crate::operation::{Cx, Run};
 use crate::pipelines::{Job, JobResult, load_job, load_run};
-use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::RepoRef;
-use oaktree_crypto::{ContentDigests, ContentHasher, HybridSignature, ObjectId};
+use oaktree_crypto::{ContentDigests, ContentHasher, ObjectId};
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
+pub use oaktree_api::provenance::*;
 
 const BUILT_BY: &str = "repo.built_by";
 pub const BUILD_STATEMENT: &[u8] = b"oaktree.build.statement.v1";
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct SignedStatement {
-    #[schemars(description = "An in-toto statement with a SLSA v1 build record")]
-    pub statement: Value,
-    pub signature: HybridSignature,
-}
 
 fn place(repo_id: &str, blob: &ObjectId) -> String {
     format!("{repo_id}/{}", blob.to_hex())
@@ -131,18 +123,6 @@ impl PlatformService {
             signature,
         }))
     }
-}
-
-operation! {
-    "provenance.get" Get "/v1/repos/{org}/{repo}/provenance/{blob}"
-    "Get signed proof of which job built a file, from which change"
-    struct GetProvenance {
-        blob: ObjectId,
-        #[serde(default)]
-        #[schemars(description = "The file name to put in the statement")]
-        name: Option<String>,
-    }
-    repo ReadRepo => SignedStatement
 }
 
 impl Run for GetProvenance {

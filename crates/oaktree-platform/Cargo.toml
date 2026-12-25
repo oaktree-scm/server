@@ -12,6 +12,7 @@ base64 = { workspace = true }
 globset = { workspace = true }
 hex = { workspace = true }
 oaktree-auth = { path = "../oaktree-auth" }
+oaktree-api = { path = "../oaktree-api" }
 oaktree-core = { path = "../oaktree-core" }
 oaktree-crypto = { path = "../oaktree-crypto" }
 oaktree-derive = { path = "../oaktree-derive" }

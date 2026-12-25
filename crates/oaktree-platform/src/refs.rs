@@ -1,27 +1,19 @@
+use crate::PlatformError;
 use crate::landing::require_signed_line;
 use crate::objects::{admitted_with_prefix, require_admitted};
 use crate::operation::{Cx, Operation, Page, Run};
 use crate::repos::{Repo, require_repo};
-use crate::{PlatformError, operation};
 use oaktree_auth::{Permissions, RepoRef};
 use oaktree_core::validate_ref_name;
 use oaktree_crypto::ObjectId;
 use oaktree_storage::{LARGEST_PAGE, REFS, RefCasRequest, Transaction, parse_object_id};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+pub use oaktree_api::refs::*;
 
 const TAGS: &str = "tags/";
 const BRANCHES: &str = "heads/";
 const SHORTEST_ID: usize = 6;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RefInfo {
-    pub name: String,
-    pub target: ObjectId,
-    pub protected: bool,
-}
 
 fn scan_refs(
     tx: &mut Transaction,
@@ -112,20 +104,6 @@ pub fn resolve(
     Err(PlatformError::NotFound(format!("branch, tag or change '{revision}'")))
 }
 
-operation! {
-    "ref.list" Get "/v1/repos/{org}/{repo}/refs" "List branches and tags"
-    struct ListRefs {
-        #[serde(default)]
-        #[schemars(description = "'heads/' for branches, 'tags/' for tags")]
-        prefix: String,
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Page<RefInfo>
-}
-
 impl Run for ListRefs {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<RefInfo>, PlatformError> {
         let id = cx.target().id.clone();
@@ -146,13 +124,6 @@ impl Run for ListRefs {
     }
 }
 
-operation! {
-    "ref.get" Get "/v1/repos/{org}/{repo}/resolve"
-    "Find the change that a branch, tag or id points to"
-    struct ResolveRevision { revision: String }
-    repo ReadRepo => ObjectId
-}
-
 impl Run for ResolveRevision {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ObjectId, PlatformError> {
         let id = cx.target().id.clone();
@@ -160,29 +131,8 @@ impl Run for ResolveRevision {
     }
 }
 
-operation! {
-    "ref.set" Put "/v1/repos/{org}/{repo}/refs/{*name}"
-    "Create, move or delete a branch or tag without landing anything new"
-    struct SetRef {
-        #[schemars(description = "'heads/<branch>' or 'tags/<tag>'")]
-        name: String,
-        #[serde(default)]
-        #[schemars(description = "The branch, tag or change to point to; leave out to delete")]
-        target: Option<String>,
-        #[serde(default)]
-        #[schemars(description = "What it points to now; leave out if it doesn't exist yet")]
-        expected: Option<ObjectId>,
-        #[serde(default)]
-        #[schemars(description = "Move or delete a protected branch or tag; administrators only")]
-        force: bool,
-    }
-    repo WriteRepo => Option<RefInfo>
-}
-
-impl SetRef {
-    fn may_force(&self, cx: &Cx<'_, Self>) -> bool {
-        self.force && cx.permit.may(Permissions::ADMIN_REPO) && cx.permit.is_person()
-    }
+fn may_force(wanted: &SetRef, cx: &Cx<'_, SetRef>) -> bool {
+    wanted.force && cx.permit.may(Permissions::ADMIN_REPO) && cx.permit.is_person()
 }
 
 fn is_on_protected<O>(
@@ -221,7 +171,7 @@ impl Run for SetRef {
         }
         let protected = repo.is_protected(&self.name) || is_tag;
         if protected && held.is_some() {
-            if !self.may_force(cx) {
+            if !may_force(self, cx) {
                 return Err(PlatformError::Blocked(format!(
                     "'{}' is protected; an administrator can use 'force'",
                     self.name
@@ -236,7 +186,7 @@ impl Run for SetRef {
             None => None,
         };
         if let (true, None, Some(target)) = (protected && !is_tag, held, target)
-            && !self.may_force(cx)
+            && !may_force(self, cx)
             && !is_on_protected(cx, &repo, &target)?
         {
             return Err(PlatformError::Blocked(format!(
@@ -247,7 +197,7 @@ impl Run for SetRef {
         }
         if let Some(target) = &target
             && !is_tag
-            && !self.may_force(cx)
+            && !may_force(self, cx)
         {
             require_signed_line(cx.service.engine(), cx.tx, &repo, target, held)?;
         }
@@ -274,17 +224,6 @@ impl Run for SetRef {
             protected,
         }))
     }
-}
-
-operation! {
-    "ref.history" Get "/v1/repos/{org}/{repo}/ref-history" "List every change made to branches and tags"
-    struct RefHistory {
-        #[serde(default)]
-        after: u64,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Vec<oaktree_storage::RefOpLogEntry>
 }
 
 impl Run for RefHistory {

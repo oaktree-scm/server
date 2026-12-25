@@ -1,9 +1,10 @@
+use crate::{PlatformError, PlatformService};
 use crate::checks::CheckState;
 use crate::directory::{check_shown_name, validate_slug};
 use crate::fair_queue::Queue;
-use crate::job_cache::{MOST_OBSERVED, Observed};
+use crate::job_cache::MOST_OBSERVED;
 use crate::objects::in_pool;
-use crate::operation::{Cx, Page, Run, list_page};
+use crate::operation::{Cx, Page, PublicCx, PublicRun, Run, list_page};
 use crate::orgs::{load_org, require_org};
 use crate::pipelines::{
     JOB_QUEUE, Job, JobLease, JobResult, LogPart, PipelineRun, Purpose, QueuedJob, Scheduler,
@@ -11,22 +12,18 @@ use crate::pipelines::{
 };
 use crate::redact::Redactor;
 use crate::repos::{Repo, require_repo};
-use crate::secrets::{SealedSecret, SecretUse, open_secrets, seal_for_runner};
-use crate::{PlatformError, PlatformService, operation, public_operation};
+use crate::secrets::{SecretUse, open_secrets, seal_for_runner};
 use oaktree_auth::{
-    AuthEngine, AuthError, IssuedToken, JobIdentity, KeyProof, Narrowing, NewToken, Permissions,
-    Subject, Ttl, WorkloadIdentity, issue_workload_jwt, random_id,
+    AuthEngine, AuthError, IssuedToken, JobIdentity, Narrowing, NewToken, Permissions, Subject, Ttl,
+    WorkloadIdentity, check_proof, issue_workload_jwt, random_id,
 };
-use oaktree_core::RepoPath;
-use oaktree_crypto::{
-    HashDomain, HybridKemPublicKey, HybridPublicKey, HybridSignature, ObjectId, hash_domain,
-};
+use oaktree_crypto::{HybridKemPublicKey, HybridPublicKey};
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
+pub use oaktree_api::runners::*;
 
 const RUNNERS: &str = "sys.runners";
 const POOLS: &str = "sys.runner_pools";
@@ -41,106 +38,7 @@ const MOST_LOOKED_AT: u32 = 100;
 const LARGEST_LOG_PART: usize = 512 * 1024;
 const MOST_LOG_PARTS: u32 = 20_000;
 const LONGEST_REASON: usize = 4096;
-pub const MOST_OUTPUTS: usize = 10_000;
 const LARGEST_REPORT: usize = 4 << 20;
-pub const RUNNER_SIGN_IN: &[u8] = b"oaktree.runner.sign-in.v1";
-pub const JOB_RECEIPT: &[u8] = b"oaktree.job.receipt.v1";
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Runner {
-    pub id: String,
-    pub name: String,
-    #[schemars(description = "The organization it belongs to; none for the shared pool")]
-    pub org_id: Option<String>,
-    pub public_key: HybridPublicKey,
-    pub labels: BTreeSet<String>,
-    #[schemars(description = "Whether it isolates jobs well enough for code from strangers")]
-    pub accepts_untrusted: bool,
-    pub paused: bool,
-    pub added_by: String,
-    pub added_at_ns: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct OutputFile {
-    pub path: RepoPath,
-    pub blob: ObjectId,
-    pub size: u64,
-    #[serde(default)]
-    pub executable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct JobReport {
-    pub exit_code: i32,
-    #[serde(default)]
-    #[schemars(description = "Why the job could not finish, such as running out of time")]
-    pub failure: Option<String>,
-    pub duration_ms: u64,
-    #[serde(default)]
-    pub cpu_ms: u64,
-    #[serde(default)]
-    pub highest_memory_mb: u32,
-    #[serde(default)]
-    pub outputs: Vec<OutputFile>,
-    #[serde(default)]
-    pub observed: Option<Observed>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct JobReceipt<'a> {
-    pub repo_id: &'a str,
-    pub run: u64,
-    pub job: &'a str,
-    pub attempt: u32,
-    pub lease: &'a str,
-    pub change: ObjectId,
-    pub tree: ObjectId,
-    pub report: &'a JobReport,
-}
-
-impl JobReceipt<'_> {
-    pub fn signing_bytes(&self) -> Result<Vec<u8>, PlatformError> {
-        let (report, observed) = self.report.without_observed()?;
-        let short = JobReceipt {
-            report: &report,
-            ..*self
-        };
-        Ok(serde_json::to_vec(&(short, observed))?)
-    }
-}
-
-impl JobReport {
-    pub fn without_observed(&self) -> Result<(Self, Option<ObjectId>), PlatformError> {
-        let digest = |observed: &Observed| -> Result<ObjectId, PlatformError> {
-            Ok(hash_domain(HashDomain::ActionCache, &serde_json::to_vec(observed)?))
-        };
-        let short = Self {
-            exit_code: self.exit_code,
-            failure: self.failure.clone(),
-            outputs: self.outputs.clone(),
-            observed: None,
-            ..*self
-        };
-        Ok((short, self.observed.as_ref().map(digest).transpose()?))
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct LeasedJob {
-    pub org: String,
-    pub repo: String,
-    pub repo_id: String,
-    pub job: Job,
-    pub lease: String,
-    pub expires_at_ns: i64,
-    pub token: IssuedToken,
-    pub env: BTreeMap<String, String>,
-    pub secrets: Vec<SealedSecret>,
-    #[schemars(description = "Files kept by the jobs this one needs")]
-    pub inputs: Vec<OutputFile>,
-}
 
 fn load_runner(tx: &mut Transaction, id: &str) -> Result<Option<Runner>, PlatformError> {
     Ok(tx.get(RUNNERS, id)?)
@@ -263,24 +161,7 @@ fn remove_runner(
 }
 
 macro_rules! runner_operations {
-    ($set:ident $set_name:literal, $list:ident $list_name:literal, $remove:ident $remove_name:literal,
-     $path:literal, $one:literal, $scope:ident $action:ident, |$cx:ident| $org_id:expr, $whose:literal) => {
-        operation! {
-            $set_name Put $one $whose
-            struct $set {
-                name: String,
-                public_key: HybridPublicKey,
-                #[serde(default)]
-                labels: BTreeSet<String>,
-                #[serde(default)]
-                #[schemars(description = "Whether it isolates jobs well enough for code from strangers")]
-                accepts_untrusted: bool,
-                #[serde(default)]
-                paused: bool,
-            }
-            $scope $action => Runner
-        }
-
+    ($set:ident $list:ident $remove:ident, |$cx:ident| $org_id:expr) => {
         impl Run for $set {
             fn run(&self, $cx: &mut Cx<'_, Self>) -> Result<Runner, PlatformError> {
                 let org_id: Option<String> = $org_id;
@@ -304,28 +185,11 @@ macro_rules! runner_operations {
             }
         }
 
-        operation! {
-            $list_name Get $path "List runners"
-            struct $list {
-                #[serde(default)]
-                after: Option<String>,
-                #[serde(default)]
-                limit: Option<u32>,
-            }
-            $scope $action => Page<Runner>
-        }
-
         impl Run for $list {
             fn run(&self, $cx: &mut Cx<'_, Self>) -> Result<Page<Runner>, PlatformError> {
                 let org_id: Option<String> = $org_id;
                 list_pool($cx.tx, pool_of(org_id.as_deref()), self.after.as_deref(), self.limit)
             }
-        }
-
-        operation! {
-            $remove_name Delete $one "Remove a runner; its jobs go back to the queue"
-            struct $remove { name: String }
-            $scope $action => ()
         }
 
         impl Run for $remove {
@@ -338,26 +202,16 @@ macro_rules! runner_operations {
     };
 }
 
-runner_operations! {
-    SetRunner "runner.set", ListRunners "runner.list", RemoveRunner "runner.remove",
-    "/v1/orgs/{org}/runners", "/v1/orgs/{org}/runners/{name}", org AdminOrg,
-    |cx| Some(cx.target().id.clone()), "Add or change a machine that runs your organization's jobs"
-}
+runner_operations! { SetRunner ListRunners RemoveRunner, |cx| Some(cx.target().id.clone()) }
 
-runner_operations! {
-    SetHostedRunner "hosted_runner.set", ListHostedRunners "hosted_runner.list",
-    RemoveHostedRunner "hosted_runner.remove",
-    "/v1/runners", "/v1/runners/{name}", PlatformScope AdminPlatform,
-    |cx| None, "Add or change a machine that runs jobs for everyone"
-}
+runner_operations! { SetHostedRunner ListHostedRunners RemoveHostedRunner, |cx| None }
 
-public_operation! {
-    "runner.sign_in" Post "/v1/runner/sessions" "Start a runner's session with its key"
-    struct SignInRunner { proof: KeyProof }
-    => IssuedToken, |input, cx| {
+impl PublicRun for SignInRunner {
+    fn run(&self, cx: &mut PublicCx<'_>) -> Result<IssuedToken, PlatformError> {
+        let input = self;
         let refused = || AuthError::ImpersonationBlocked(input.proof.subject.clone());
         let runner = load_runner(cx.tx, &input.proof.subject)?.ok_or_else(refused)?;
-        input.proof.verify(cx.tx, RUNNER_SIGN_IN, &runner.public_key, cx.now_ns)?;
+        check_proof(&input.proof, cx.tx, RUNNER_SIGN_IN, &runner.public_key, cx.now_ns)?;
         let subject = Subject::Runner { id: runner.id };
         Ok(cx.service.auth().issue(
             cx.tx,
@@ -388,20 +242,6 @@ where
         return Err(PlatformError::Blocked("only a runner can do this".to_string()));
     };
     load_runner(cx.tx, id)?.ok_or_else(|| PlatformError::NotFound("this runner".to_string()))
-}
-
-operation! {
-    "runner.lease" Post "/v1/runner/leases" "Take the next job this runner can do"
-    struct LeaseJob {
-        cpus: u16,
-        memory_mb: u32,
-        #[serde(default)]
-        #[schemars(description = "Whether it can give each job a virtual machine of its own")]
-        isolates: bool,
-        #[schemars(description = "A fresh key that only this lease uses, to seal secrets to")]
-        seal_to: HybridKemPublicKey,
-    }
-    TokenScope WorkAsRunner => Option<LeasedJob>, Secret
 }
 
 fn fits(offer: &LeaseJob, runner: &Runner, queued: &QueuedJob) -> bool {
@@ -473,69 +313,67 @@ fn hosted_jobs(tx: &mut Transaction, org_id: &str) -> Result<usize, PlatformErro
     Ok(running.iter().filter(|(_, job)| job.hosted).count())
 }
 
-impl LeaseJob {
-    fn candidates(
-        &self,
-        cx: &mut Cx<'_, Self>,
-        runner: &Runner,
-    ) -> Result<Vec<(String, QueuedJob)>, PlatformError> {
-        if let Some(org_id) = &runner.org_id {
-            if !is_open(cx.tx, org_id)? {
-                return Ok(Vec::new());
-            }
-            let mut waiting = Vec::new();
-            let own = Queue {
-                space: JOB_QUEUE,
-                within: &format!("{org_id}/"),
-                start: "",
-                parts_in_group: 2,
-            };
-            own.each_group(cx.tx, |tx, group| {
-                waiting.extend(self.fitting(tx, runner, group)?);
-                Ok(ControlFlow::Continue(()))
-            })?;
-            let since = |place: &str| place.split('/').nth(2).unwrap_or_default().to_string();
-            waiting.sort_by_cached_key(|(place, _)| since(place));
-            return Ok(waiting);
+fn candidates(
+    asked: &LeaseJob,
+    cx: &mut Cx<'_, LeaseJob>,
+    runner: &Runner,
+) -> Result<Vec<(String, QueuedJob)>, PlatformError> {
+    if let Some(org_id) = &runner.org_id {
+        if !is_open(cx.tx, org_id)? {
+            return Ok(Vec::new());
         }
-        let limit = cx.service.settings().hosted_jobs_per_org;
-        let mut allowed: BTreeMap<String, bool> = BTreeMap::new();
-        let mut found = Vec::new();
-        let shared = Queue {
+        let mut waiting = Vec::new();
+        let own = Queue {
             space: JOB_QUEUE,
-            within: "",
-            start: &format!("o_{}", random_id()?),
+            within: &format!("{org_id}/"),
+            start: "",
             parts_in_group: 2,
         };
-        shared.each_group(cx.tx, |tx, group| {
-            let org_id = group.split('/').next().unwrap_or_default().to_string();
-            let free = match allowed.get(&org_id) {
-                Some(free) => *free,
-                None => {
-                    let free = is_open(tx, &org_id)? && hosted_jobs(tx, &org_id)? < limit;
-                    allowed.insert(org_id, free);
-                    free
-                }
-            };
-            if free {
-                found.extend(self.fitting(tx, runner, group)?);
-            }
-            Ok(if found.len() >= SPREAD { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+        own.each_group(cx.tx, |tx, group| {
+            waiting.extend(fitting(asked, tx, runner, group)?);
+            Ok(ControlFlow::Continue(()))
         })?;
-        Ok(found)
+        let since = |place: &str| place.split('/').nth(2).unwrap_or_default().to_string();
+        waiting.sort_by_cached_key(|(place, _)| since(place));
+        return Ok(waiting);
     }
+    let limit = cx.service.settings().hosted_jobs_per_org;
+    let mut allowed: BTreeMap<String, bool> = BTreeMap::new();
+    let mut found = Vec::new();
+    let shared = Queue {
+        space: JOB_QUEUE,
+        within: "",
+        start: &format!("o_{}", random_id()?),
+        parts_in_group: 2,
+    };
+    shared.each_group(cx.tx, |tx, group| {
+        let org_id = group.split('/').next().unwrap_or_default().to_string();
+        let free = match allowed.get(&org_id) {
+            Some(free) => *free,
+            None => {
+                let free = is_open(tx, &org_id)? && hosted_jobs(tx, &org_id)? < limit;
+                allowed.insert(org_id, free);
+                free
+            }
+        };
+        if free {
+            found.extend(fitting(asked, tx, runner, group)?);
+        }
+        Ok(if found.len() >= SPREAD { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+    })?;
+    Ok(found)
+}
 
-    fn fitting(
-        &self,
-        tx: &mut Transaction,
-        runner: &Runner,
-        group: &str,
-    ) -> Result<Vec<(String, QueuedJob)>, PlatformError> {
-        let mut waiting: Vec<(String, QueuedJob)> =
-            tx.list(JOB_QUEUE, &format!("{group}/"), None, SPREAD)?;
-        waiting.retain(|(_, queued)| fits(self, runner, queued));
-        Ok(waiting)
-    }
+fn fitting(
+    asked: &LeaseJob,
+    tx: &mut Transaction,
+    runner: &Runner,
+    group: &str,
+) -> Result<Vec<(String, QueuedJob)>, PlatformError> {
+    let mut waiting: Vec<(String, QueuedJob)> =
+        tx.list(JOB_QUEUE, &format!("{group}/"), None, SPREAD)?;
+    waiting.retain(|(_, queued)| fits(asked, runner, queued));
+    Ok(waiting)
 }
 
 impl Run for LeaseJob {
@@ -544,7 +382,7 @@ impl Run for LeaseJob {
         if runner.paused {
             return Ok(None);
         }
-        let mut waiting = self.candidates(cx, &runner)?;
+        let mut waiting = candidates(self, cx, &runner)?;
         waiting.truncate(SPREAD);
         while !waiting.is_empty() {
             let mut pick = [0u8; 1];
@@ -723,15 +561,6 @@ fn job_env(
     env
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct LeasePlace {
-    pub repo_id: String,
-    pub run: u64,
-    pub job: String,
-    pub lease: String,
-}
-
 fn held_job<O>(cx: &mut Cx<'_, O>, place: &LeasePlace) -> Result<Option<(Repo, Job)>, PlatformError>
 where
     O: crate::operation::Operation,
@@ -749,19 +578,6 @@ where
 
 fn lost() -> PlatformError {
     PlatformError::Conflict("this lease has ended; stop the job".to_string())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct LeaseAnswer {
-    #[schemars(description = "False when the job was cancelled or given to another runner")]
-    pub keep_going: bool,
-    pub expires_at_ns: i64,
-}
-
-operation! {
-    "runner.renew" Post "/v1/runner/leases/renew" "Keep a job while it is still running"
-    struct RenewJobLease { place: LeasePlace }
-    TokenScope WorkAsRunner => LeaseAnswer
 }
 
 impl Run for RenewJobLease {
@@ -795,17 +611,6 @@ impl Run for RenewJobLease {
     }
 }
 
-operation! {
-    "runner.write_log" Post "/v1/runner/leases/log" "Add what a job printed to its log"
-    struct WriteLog {
-        place: LeasePlace,
-        #[schemars(description = "Counts up from 0, so a repeated request changes nothing")]
-        part: u32,
-        text: String,
-    }
-    TokenScope WorkAsRunner => LogPart
-}
-
 impl Run for WriteLog {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<LogPart, PlatformError> {
         let (repo, mut job) = held_job(cx, &self.place)?.ok_or_else(lost)?;
@@ -835,16 +640,6 @@ impl Run for WriteLog {
         save_job(cx.tx, &repo.id, &job)?;
         Ok(part)
     }
-}
-
-operation! {
-    "runner.finish" Post "/v1/runner/leases/finish" "Report how a job ended, signed by the runner"
-    struct FinishJob {
-        place: LeasePlace,
-        report: JobReport,
-        signature: HybridSignature,
-    }
-    TokenScope WorkAsRunner => CheckState
 }
 
 impl Run for FinishJob {
@@ -904,16 +699,6 @@ impl Run for FinishJob {
     }
 }
 
-operation! {
-    "runner.give_back" Post "/v1/runner/leases/give-back"
-    "Give a job back that this runner could not do, so another one can try"
-    struct GiveBackJob {
-        place: LeasePlace,
-        reason: String,
-    }
-    TokenScope WorkAsRunner => CheckState
-}
-
 impl Run for GiveBackJob {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<CheckState, PlatformError> {
         let (repo, mut job) = held_job(cx, &self.place)?.ok_or_else(lost)?;
@@ -935,13 +720,6 @@ fn try_elsewhere(
         return Ok(());
     }
     scheduler.requeue(repo, job, now_ns)
-}
-
-operation! {
-    "job.identity" Post "/v1/repos/{org}/{repo}/identity-tokens"
-    "Get a signed identity token for a running job, for other services to check"
-    struct IssueJobIdentity { audience: String }
-    repo ReadRepo => String, Secret
 }
 
 impl Run for IssueJobIdentity {

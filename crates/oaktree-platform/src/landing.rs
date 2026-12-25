@@ -1,3 +1,4 @@
+use crate::{PlatformError, PlatformService};
 use crate::breakages::{LandingRecord, record_landing};
 use crate::checks::{CheckState, require_passed};
 use crate::comment_only::only_comments_changed;
@@ -7,32 +8,31 @@ use crate::leases::{Places, blocking_lease};
 use crate::merge_queue::left_by_landing;
 use crate::objects::{add_to_pool, admit, is_vouched, vouch};
 use crate::operation::{Cx, Page, Run, emit_event, list_page};
+use crate::orgs::{AgentPolicy, load_team, require_org};
 use crate::pipeline_spec::Trigger;
 use crate::pipelines::{Purpose, Scheduler, Start, lane};
-use crate::orgs::{AgentPolicy, load_team, require_org};
-use crate::repos::{Repo, branch_ref, require_repo};
+use crate::repos::{Repo, branch_ref, landing_policy, require_repo};
 use crate::reviews::{
-    Review, Verdict, VerdictKind, close_covered, load_review, mark_landed, open_comments, open_review_of, verdicts,
+    Review, Verdict, VerdictKind, close_covered, load_review, mark_landed, open_comments,
+    open_review_of, verdicts,
 };
-use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{
-    AuthError, Caller, Identity, Land, Permissions, Permit, RepoName, RepoRef, Subject,
-    SecretSearch, audit_permit, load_account, require_signature,
+    AuthError, Caller, Identity, Land, Permissions, Permit, RepoName, RepoRef, SecretSearch,
+    Subject, audit_permit, load_account, require_signature,
 };
 use oaktree_core::{Changeset, RepoPath};
+use oaktree_crypto::ObjectId;
 use oaktree_derive::DerivationEngine;
-use oaktree_crypto::{ObjectId};
 use oaktree_derive::TreeStager;
 use oaktree_merge::{
-    Attachment, LandOutcome, LandReceipt, LandRequest, LandedChangeset, MergeError,
-    PathConflict, base_of, touched_paths,
+    Attachment, LandOutcome, LandRequest, LandedChangeset, MergeError, PathConflict, base_of,
+    touched_paths,
 };
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+pub use oaktree_api::landing::*;
 
 const LARGEST_COMPARED: u64 = 4 << 20;
 const LANDED: &str = "repo.landed";
@@ -55,41 +55,6 @@ pub struct StackLanding {
     pub via: Via,
     pub review: Option<u64>,
     pub dry_run: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum LandReport {
-    Landed {
-        receipt: LandReceipt,
-    },
-    AlreadyLanded {
-        changes: Vec<LandedChangeset>,
-    },
-    Ready {
-        onto: Option<ObjectId>,
-        needs_rebase: bool,
-        files_changed: usize,
-        changes: usize,
-    },
-    Conflicted {
-        tip: Option<ObjectId>,
-        conflicts: Vec<PathConflict>,
-        reason: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Contribution {
-    pub change: ObjectId,
-    pub actor: String,
-    pub sponsor: String,
-    pub model: Option<String>,
-    pub landed_by: String,
-    pub branch: String,
-    pub files: usize,
-    pub message: String,
-    pub landed_at_ns: i64,
 }
 
 fn approvals_of(needed: usize) -> String {
@@ -396,7 +361,7 @@ impl PlatformService {
         };
         let result = self
             .landing()
-            .land_with_policy(request, &repo.policy.landing_policy());
+            .land_with_policy(request, &landing_policy(&repo.policy));
         Ok(match result {
             Ok(LandOutcome::Landed(receipt)) => {
                 if let Some(first) = receipt.landed_stack.first() {
@@ -941,17 +906,6 @@ impl Rules<'_> {
     }
 }
 
-operation! {
-    "change.land" Post "/v1/repos/{org}/{repo}/landings"
-    "Land uploaded changes on a branch, rebasing them if needed"
-    struct LandChanges {
-        branch: String,
-        #[schemars(description = "Change ids, oldest first")]
-        changes: Vec<ObjectId>,
-    }
-    repo Land => LandReport, ByItself
-}
-
 impl Run for LandChanges {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<LandReport, PlatformError> {
         let repo_id = cx.target().id.clone();
@@ -972,20 +926,6 @@ impl Run for LandChanges {
         };
         cx.service.land(cx.caller, &landing, cx.now_ns)
     }
-}
-
-operation! {
-    "contribution.list" Get "/v1/repos/{org}/{repo}/contributions"
-    "See what a person or agent has landed"
-    struct ListContributions {
-        #[schemars(description = "An account, or an agent and everything it started")]
-        actor: String,
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Page<Contribution>
 }
 
 impl Run for ListContributions {

@@ -1,16 +1,15 @@
+use crate::{PlatformError, PlatformService};
 use crate::accounts::{AccountView, own_account};
 use crate::operation::{Cx, Run};
 use crate::orgs::{
-    Closed, Invitation, Org, OrgMembership, disband, drop_member, invitations_of, load_org, memberships_of,
-    require_org, save_org, withdraw_invitation,
+    Closed, Org, disband, drop_member, invitations_of, load_org, memberships_of, require_org,
+    save_org, withdraw_invitation,
 };
 use crate::repos::{live_repos, repos_of};
-use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{OrgName, TOKEN_RECORDS, TokenRecord, Ttl, list_accounts, save_account};
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use oaktree_api::closing::*;
 
 const CLOSED: &str = "sys.closed_orgs";
 const KEEP_CLOSED: Ttl = Ttl::days(30);
@@ -52,16 +51,6 @@ fn close(tx: &mut Transaction, mut org: Org, now_ns: i64) -> Result<Org, Platfor
     Ok(org)
 }
 
-operation! {
-    "org.delete" Delete "/v1/orgs/{org}"
-    "Delete an organization that has no repositories; its name is free again after 30 days"
-    struct DeleteOrg {
-        #[schemars(description = "The organization's name again, to be sure")]
-        confirm: String,
-    }
-    org AdminOrg => Org
-}
-
 impl Run for DeleteOrg {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Org, PlatformError> {
         if !cx.permit.is_person() {
@@ -76,27 +65,6 @@ impl Run for DeleteOrg {
         }
         close(cx.tx, org, cx.now_ns)
     }
-}
-
-operation! {
-    "org.administer" Patch "/v1/admin/orgs/{org}"
-    "Close an organization to everyone, open it again, or change how much it may keep"
-    struct AdministerOrg {
-        org: String,
-        #[serde(default)]
-        #[schemars(description = "Close it, for this reason; its members are told")]
-        suspend: Option<String>,
-        #[serde(default)]
-        #[schemars(description = "Open it again")]
-        resume: bool,
-        #[serde(default)]
-        #[schemars(description = "Most repositories it may have")]
-        most_repos: Option<usize>,
-        #[serde(default)]
-        #[schemars(description = "Most bytes each of its repositories may keep")]
-        most_bytes_per_repo: Option<u64>,
-    }
-    PlatformScope AdminPlatform => Org
 }
 
 impl Run for AdministerOrg {
@@ -127,28 +95,6 @@ impl Run for AdministerOrg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct OrgUsage {
-    pub repos: usize,
-    pub most_repos: usize,
-    pub bytes: u64,
-    pub most_bytes_per_repo: u64,
-    #[schemars(description = "The largest repositories, with the bytes uploaded to each")]
-    pub largest: Vec<RepoUsage>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct RepoUsage {
-    pub repo: String,
-    pub bytes: u64,
-}
-
-operation! {
-    "org.usage" Get "/v1/orgs/{org}/usage" "Show how much an organization keeps and may keep"
-    struct ShowUsage {}
-    org AdminOrg => OrgUsage
-}
-
 impl Run for ShowUsage {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<OrgUsage, PlatformError> {
         let org = require_org(cx.tx, &cx.target().id.clone())?;
@@ -173,22 +119,6 @@ impl Run for ShowUsage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct AccountExport {
-    pub account: AccountView,
-    pub organizations: Vec<OrgMembership>,
-    pub invitations: Vec<Invitation>,
-    pub tokens: Vec<TokenRecord>,
-    #[schemars(description = "Repositories of your own organization; 'oak export' saves each")]
-    pub repositories: Vec<String>,
-}
-
-operation! {
-    "account.export" Get "/v1/account/export" "Get everything this server keeps about you"
-    struct ExportAccount {}
-    AccountScope ManageAccount => AccountExport
-}
-
 impl Run for ExportAccount {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountExport, PlatformError> {
         let account = own_account(cx.tx, cx.permit.subject())?;
@@ -209,16 +139,6 @@ impl Run for ExportAccount {
             repositories,
         })
     }
-}
-
-operation! {
-    "account.delete" Delete "/v1/account"
-    "Delete your account; changes, reviews and comments you wrote keep your account name"
-    struct DeleteAccount {
-        #[schemars(description = "Your account name again, to be sure")]
-        confirm: String,
-    }
-    AccountScope ManageAccount => AccountView
 }
 
 impl Run for DeleteAccount {

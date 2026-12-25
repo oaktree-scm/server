@@ -1,15 +1,14 @@
+use crate::PlatformError;
 use crate::directory::check_shown_name;
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::reviews::load_review;
-use crate::{PlatformError, operation};
 use oaktree_auth::{Permissions, active_account};
 use oaktree_core::validate_clean_text;
 use oaktree_crypto::ObjectId;
 use oaktree_storage::Transaction;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
+pub use oaktree_api::issues::*;
 
 const ISSUES: &str = "repo.issues";
 const COMMENTS: &str = "repo.issue_comments";
@@ -17,41 +16,6 @@ const CAMPAIGNS: &str = "repo.campaigns";
 const NUMBERS: &str = "repo.numbers";
 const LONGEST_TITLE: usize = 512;
 const LONGEST_BODY: usize = 256 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum IssueState {
-    Open,
-    Closed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Issue {
-    pub number: u64,
-    pub title: String,
-    pub body: String,
-    pub author: String,
-    pub state: IssueState,
-    pub labels: BTreeSet<String>,
-    pub assignees: BTreeSet<String>,
-    pub milestone: Option<String>,
-    pub closed_by: Option<String>,
-    #[schemars(description = "Changes that said they fix it")]
-    pub fixed_by: Vec<ObjectId>,
-    pub comments: u64,
-    pub created_at_ns: i64,
-    pub updated_at_ns: i64,
-    pub closed_at_ns: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Comment {
-    pub id: u64,
-    pub author: String,
-    pub body: String,
-    pub created_at_ns: i64,
-    pub edited_at_ns: Option<i64>,
-}
 
 pub fn numbered(repo_id: &str, number: u64) -> String {
     format!("{repo_id}/{number:012}")
@@ -93,22 +57,6 @@ fn check_assignees(tx: &mut Transaction, names: &BTreeSet<String>) -> Result<(),
     Ok(())
 }
 
-operation! {
-    "issue.create" Post "/v1/repos/{org}/{repo}/issues" "Open an issue"
-    struct CreateIssue {
-        title: String,
-        #[serde(default)]
-        body: String,
-        #[serde(default)]
-        labels: BTreeSet<String>,
-        #[serde(default)]
-        assignees: BTreeSet<String>,
-        #[serde(default)]
-        milestone: Option<String>,
-    }
-    repo WriteIssues => Issue
-}
-
 impl Run for CreateIssue {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Issue, PlatformError> {
         check_title(&self.title)?;
@@ -147,34 +95,11 @@ impl Run for CreateIssue {
     }
 }
 
-operation! {
-    "issue.get" Get "/v1/repos/{org}/{repo}/issues/{number}" "Show an issue"
-    struct GetIssue { number: u64 }
-    repo ReadRepo => Issue
-}
-
 impl Run for GetIssue {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Issue, PlatformError> {
         let repo_id = cx.target().id.clone();
         load_issue(cx.tx, &repo_id, self.number)
     }
-}
-
-operation! {
-    "issue.list" Get "/v1/repos/{org}/{repo}/issues" "List issues"
-    struct ListIssues {
-        #[serde(default)]
-        state: Option<IssueState>,
-        #[serde(default)]
-        label: Option<String>,
-        #[serde(default)]
-        assignee: Option<String>,
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Page<Issue>
 }
 
 impl Run for ListIssues {
@@ -193,28 +118,6 @@ impl Run for ListIssues {
             },
         )
     }
-}
-
-operation! {
-    "issue.update" Patch "/v1/repos/{org}/{repo}/issues/{number}"
-    "Edit, close or reopen an issue"
-    struct UpdateIssue {
-        number: u64,
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        body: Option<String>,
-        #[serde(default)]
-        state: Option<IssueState>,
-        #[serde(default)]
-        labels: Option<BTreeSet<String>>,
-        #[serde(default)]
-        assignees: Option<BTreeSet<String>>,
-        #[serde(default)]
-        #[schemars(description = "An empty text clears it")]
-        milestone: Option<String>,
-    }
-    repo WriteIssues => Issue
 }
 
 impl Run for UpdateIssue {
@@ -263,15 +166,6 @@ impl Run for UpdateIssue {
     }
 }
 
-operation! {
-    "issue.comment" Post "/v1/repos/{org}/{repo}/issues/{number}/comments" "Comment on an issue"
-    struct CommentOnIssue {
-        number: u64,
-        body: String,
-    }
-    repo WriteIssues => Comment
-}
-
 impl Run for CommentOnIssue {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Comment, PlatformError> {
         check_body(&self.body)?;
@@ -294,17 +188,6 @@ impl Run for CommentOnIssue {
     }
 }
 
-operation! {
-    "issue.edit_comment" Patch "/v1/repos/{org}/{repo}/issues/{number}/comments/{id}"
-    "Edit one of your comments"
-    struct EditIssueComment {
-        number: u64,
-        id: u64,
-        body: String,
-    }
-    repo WriteIssues => Comment
-}
-
 impl Run for EditIssueComment {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Comment, PlatformError> {
         check_body(&self.body)?;
@@ -321,19 +204,6 @@ impl Run for EditIssueComment {
         cx.tx.put(COMMENTS, &place, &comment)?;
         Ok(comment)
     }
-}
-
-operation! {
-    "issue.list_comments" Get "/v1/repos/{org}/{repo}/issues/{number}/comments"
-    "Read the comments on an issue"
-    struct ListIssueComments {
-        number: u64,
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Page<Comment>
 }
 
 impl Run for ListIssueComments {
@@ -379,35 +249,6 @@ pub fn close_referenced(
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Campaign {
-    pub number: u64,
-    pub title: String,
-    pub objective: String,
-    pub coordinator: String,
-    pub issues: BTreeSet<u64>,
-    pub reviews: BTreeSet<u64>,
-    pub created_at_ns: i64,
-}
-
-operation! {
-    "campaign.set" Put "/v1/repos/{org}/{repo}/campaigns"
-    "Group the issues and reviews of a larger effort"
-    struct SetCampaign {
-        #[serde(default)]
-        #[schemars(description = "Leave out to start a new campaign")]
-        number: Option<u64>,
-        title: String,
-        #[serde(default)]
-        objective: String,
-        #[serde(default)]
-        issues: BTreeSet<u64>,
-        #[serde(default)]
-        reviews: BTreeSet<u64>,
-    }
-    repo WriteIssues => Campaign
-}
-
 impl Run for SetCampaign {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Campaign, PlatformError> {
         check_title(&self.title)?;
@@ -450,17 +291,6 @@ impl Run for SetCampaign {
         cx.tx.put(CAMPAIGNS, &numbered(&repo_id, number), &campaign)?;
         Ok(campaign)
     }
-}
-
-operation! {
-    "campaign.list" Get "/v1/repos/{org}/{repo}/campaigns" "List campaigns"
-    struct ListCampaigns {
-        #[serde(default)]
-        after: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    }
-    repo ReadRepo => Page<Campaign>
 }
 
 impl Run for ListCampaigns {

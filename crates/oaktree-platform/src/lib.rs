@@ -36,7 +36,6 @@ pub mod pipelines;
 pub mod proposals;
 pub mod provenance;
 pub mod readiness;
-pub mod redact;
 pub mod refs;
 pub mod registry;
 pub mod releases;
@@ -49,13 +48,14 @@ pub mod daily_counts;
 pub mod webhooks;
 
 use egress::{Egress, NoEgress};
+use oaktree_api::ApiError;
 use oaktree_auth::{AuthEngine, AuthError, GcraConfig, open_key_ring, refresh_key_ring};
 use oaktree_crypto::{KeyRing, RootKey};
 use oaktree_derive::{DerivationEngine, DeriveError};
 use oaktree_merge::{LandingCoordinator, LandingPolicy, MergeError};
 use oaktree_storage::{MvccCatalog, SegmentCas, StorageError};
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+pub use oaktree_api::{ErrorKind, redact};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
@@ -85,38 +85,6 @@ pub enum PlatformError {
     Unavailable(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ErrorKind {
-    Invalid,
-    Unauthenticated,
-    Forbidden,
-    NotFound,
-    Conflict,
-    TooLarge,
-    RateLimited,
-    OutOfSpace,
-    Unavailable,
-    Internal,
-}
-
-impl ErrorKind {
-    pub const fn status(self) -> u16 {
-        match self {
-            Self::Invalid => 400,
-            Self::Unauthenticated => 401,
-            Self::Forbidden => 403,
-            Self::NotFound => 404,
-            Self::Conflict => 409,
-            Self::TooLarge => 413,
-            Self::RateLimited => 429,
-            Self::OutOfSpace => 507,
-            Self::Unavailable => 503,
-            Self::Internal => 500,
-        }
-    }
-}
-
 fn storage_kind(error: &StorageError) -> ErrorKind {
     match error {
         StorageError::NotFound(_) => ErrorKind::NotFound,
@@ -142,6 +110,7 @@ fn auth_kind(error: &AuthError) -> ErrorKind {
         AuthError::Crypto(_) | AuthError::Json(_) | AuthError::AuditTampered { .. } => {
             ErrorKind::Internal
         }
+        AuthError::Api(inner) => inner.kind(),
         AuthError::Core(_) | AuthError::InvalidAttenuation(_) => ErrorKind::Invalid,
         AuthError::MissingToken
         | AuthError::MalformedToken
@@ -201,6 +170,19 @@ impl PlatformError {
         match self {
             Self::Auth(AuthError::RateLimited { retry_after_ms }) => Some(*retry_after_ms),
             _ => None,
+        }
+    }
+}
+
+impl From<ApiError> for PlatformError {
+    fn from(error: ApiError) -> Self {
+        match error {
+            ApiError::Core(inner) => Self::Core(inner),
+            ApiError::Crypto(inner) => Self::Crypto(inner),
+            ApiError::Json(inner) => Self::Json(inner),
+            ApiError::NotFound(what) => Self::NotFound(what),
+            ApiError::Conflict(why) => Self::Conflict(why),
+            ApiError::Validation(why) => Self::Validation(why),
         }
     }
 }
