@@ -54,8 +54,10 @@ pub async fn json_body(
     hold: Hold,
     headers: &HeaderMap,
     body: axum::body::Body,
+    largest: usize,
 ) -> Result<(Vec<u8>, Hold), Refusal> {
-    let (bytes, hold) = read_body(hold, body, app.config.limits.json_bytes).await?;
+    let largest = largest.min(app.config.limits.json_bytes);
+    let (bytes, hold) = read_body(hold, body, largest).await?;
     if !bytes.is_empty() && !is_json(headers) {
         return Err(Refusal::invalid("send the body as application/json"));
     }
@@ -99,7 +101,7 @@ async fn operate(
     };
     if !spec.reads() {
         let bytes;
-        (bytes, hold) = json_body(&app, hold, &parts.headers, body).await?;
+        (bytes, hold) = json_body(&app, hold, &parts.headers, body, spec.largest_input()).await?;
         let sent: Map<String, Value> = if bytes.is_empty() {
             Map::new()
         } else {

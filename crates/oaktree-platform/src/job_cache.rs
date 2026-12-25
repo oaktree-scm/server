@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const RESULTS: &str = "repo.job_results";
 const MOST_REMEMBERED: usize = 8;
+const MOST_REMEMBERED_BYTES: usize = 32 << 20;
 pub const MOST_OBSERVED: usize = 200_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -179,10 +180,13 @@ pub fn remember(
     }
     let place = shape.place()?;
     let mut known: Vec<Remembered> = tx.get(RESULTS, &place)?.unwrap_or_default();
-    let observed = match observed {
-        Some(observed) => Some(Fingerprints::take(stager, tree, observed)?),
-        None => None,
-    };
+    let prints = observed.map(|observed| Fingerprints::take(stager, tree, observed)).transpose()?;
+    let mut observed = None;
+    if let Some(prints) = prints
+        && serde_json::to_vec(&prints)?.len() <= MOST_REMEMBERED_BYTES
+    {
+        observed = Some(prints);
+    }
     known.retain(|earlier| {
         earlier.tree != *tree && (observed.is_none() || earlier.observed != observed)
     });
@@ -195,5 +199,8 @@ pub fn remember(
         },
     );
     known.truncate(MOST_REMEMBERED);
+    while known.len() > 1 && serde_json::to_vec(&known)?.len() > MOST_REMEMBERED_BYTES {
+        known.pop();
+    }
     Ok(tx.put(RESULTS, &place, &known)?)
 }

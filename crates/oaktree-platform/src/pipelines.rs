@@ -1,6 +1,8 @@
+use crate::breakages::take_up_breakages;
 use crate::checks::{Check, CheckState, record_check};
 use crate::issues::next_number;
-use crate::job_cache::{JobPlace, JobShape, find_identical, remember};
+use crate::job_cache::{JobPlace, JobShape, Observed, find_identical, remember};
+use crate::merge_queue::take_up_queues;
 use crate::objects::{is_vouched, require_admitted, vouch};
 use crate::operation::{Cx, Page, Run, emit_as, list_page};
 use crate::pipeline_spec::{JobSpec, PROJECT_FILE, Pipeline, ProjectFile, Trigger};
@@ -82,6 +84,9 @@ pub struct JobLease {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct JobResult {
     pub report: JobReport,
+    #[serde(default)]
+    #[schemars(description = "Digest of the list of files it read, which the signature covers")]
+    pub observed: Option<ObjectId>,
     pub runner: String,
     pub lease: String,
     pub signature: HybridSignature,
@@ -106,6 +111,9 @@ pub struct Job {
     pub result: Option<JobResult>,
     pub reused_from: Option<JobPlace>,
     pub log_parts: u32,
+    #[serde(default)]
+    #[schemars(description = "Someone asked to really run it again, not to reuse a result")]
+    pub again: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +350,7 @@ impl Scheduler<'_> {
                 result: None,
                 reused_from: None,
                 log_parts: 0,
+                again: false,
             };
             save_job(self.tx, repo_id, &job)?;
         }
@@ -461,7 +470,11 @@ impl Scheduler<'_> {
                     trusted: job.trusted,
                 };
                 let stager = TreeStager::new(self.cas);
-                if let Some(place) = find_identical(self.tx, &stager, &shape, &job.tree)? {
+                let known = match job.again {
+                    true => None,
+                    false => find_identical(self.tx, &stager, &shape, &job.tree)?,
+                };
+                if let Some(place) = known {
                     let source = load_job(self.tx, &repo.id, place.run, &place.job)?;
                     job.state = CheckState::Passed;
                     job.result = source.result;
@@ -526,6 +539,7 @@ impl Scheduler<'_> {
         repo: &Repo,
         job: &mut Job,
         result: JobResult,
+        observed: Option<&Observed>,
         now_ns: i64,
     ) -> Result<PipelineRun, PlatformError> {
         let report = result.report.clone();
@@ -550,7 +564,7 @@ impl Scheduler<'_> {
                 job: job.name.clone(),
             };
             let stager = TreeStager::new(self.cas);
-            remember(self.tx, &stager, &shape, &job.tree, source, report.observed.as_ref())?;
+            remember(self.tx, &stager, &shape, &job.tree, source, observed)?;
             return self.settle(repo, job, CheckState::Passed, None, now_ns);
         }
         if job.attempt - job.retries_since <= u32::from(job.spec.retries) {
@@ -617,17 +631,48 @@ impl Scheduler<'_> {
         reason: &str,
         now_ns: i64,
     ) -> Result<(), PlatformError> {
-        let prefix = format!("{}/", repo.id);
-        let open: Vec<(String, ())> = self.tx.list(OPEN_RUNS, &prefix, None, usize::MAX)?;
-        for (place, ()) in open {
-            let Some(run) = self.tx.get::<PipelineRun>(RUNS, &place)? else {
-                continue;
-            };
+        for run in self.open_runs(&repo.id)? {
             if matching(&run) {
                 self.cancel(repo, run.number, reason, now_ns)?;
             }
         }
         Ok(())
+    }
+
+    fn open_runs(&mut self, repo_id: &str) -> Result<Vec<PipelineRun>, PlatformError> {
+        let open: Vec<(String, ())> =
+            self.tx.list(OPEN_RUNS, &format!("{repo_id}/"), None, usize::MAX)?;
+        let mut runs = Vec::new();
+        for (place, ()) in open {
+            runs.extend(self.tx.get::<PipelineRun>(RUNS, &place)?);
+        }
+        Ok(runs)
+    }
+
+    pub fn set_aside(&mut self, repo: &Repo) -> Result<(), PlatformError> {
+        for run in self.open_runs(&repo.id)? {
+            for mut job in jobs_of(self.tx, &repo.id, run.number)? {
+                if job.state.is_final() {
+                    continue;
+                }
+                end_lease(self.tx, self.auth, repo, &mut job)?;
+                if let Some(place) = job.queued_as.take() {
+                    self.tx.delete(JOB_QUEUE, &place)?;
+                }
+                job.state = CheckState::Waiting;
+                job.retries_since = job.attempt;
+                save_job(self.tx, &repo.id, &job)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn take_up(&mut self, repo: &Repo, now_ns: i64) -> Result<(), PlatformError> {
+        for mut run in self.open_runs(&repo.id)? {
+            self.advance(repo, &mut run, now_ns)?;
+        }
+        take_up_queues(self.tx, &repo.id)?;
+        take_up_breakages(self.tx, &repo.id)
     }
 }
 
@@ -923,6 +968,7 @@ impl Run for RetryRun {
                 job.reason = None;
                 job.retries_since = job.attempt;
                 job.reused_from = None;
+                job.again = self.all;
                 save_job(cx.tx, &repo.id, &job)?;
             }
         }

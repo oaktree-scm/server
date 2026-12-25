@@ -3,6 +3,7 @@ use crate::objects::is_admitted;
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::repos::{branch_ref, require_repo};
 use crate::{PlatformError, operation};
+use oaktree_core::validate_clean_text;
 use oaktree_crypto::ObjectId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use std::cmp::Ordering;
 const METRICS: &str = "repo.metrics";
 const RECENT: &str = "repo.metrics_recent";
 const MOST_SAMPLES: usize = 1000;
+const LONGEST_UNIT: usize = 50;
 const COMPARED_WITH: usize = 20;
 const FEWEST_TO_COMPARE: usize = 3;
 const UNUSUAL: f64 = 3.5;
@@ -82,6 +84,7 @@ operation! {
 impl Run for RecordMetric {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Measurement, PlatformError> {
         check_name(&self.name)?;
+        validate_clean_text(&self.unit, LONGEST_UNIT)?;
         let sensible = self.samples.iter().all(|value| value.is_finite());
         if self.samples.is_empty() || self.samples.len() > MOST_SAMPLES || !sensible {
             return Err(PlatformError::Validation(format!("send 1 to {MOST_SAMPLES} numbers")));

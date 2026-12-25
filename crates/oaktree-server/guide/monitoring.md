@@ -12,7 +12,7 @@ Alert rules for all of this come with the program:
 oak-server alerts
 ```
 
-Save the output as a rules file. Each alert names the part of this guide that says what to do.
+Save the output as a rules file. Each alert names the part of this guide that says what to do. Give your scrape jobs names that start with `oak`; the alert for a server that is gone looks for them.
 
 ## Traces
 

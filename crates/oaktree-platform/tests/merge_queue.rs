@@ -408,3 +408,49 @@ fn a_stopped_test_or_a_check_nobody_ran_keeps_a_review_out() -> TestResult {
     assert_eq!((setup.state(number)?.0.as_str(), setup.tip()?.0), ("open", before));
     Ok(())
 }
+
+#[test]
+fn a_branch_that_moved_back_is_still_looked_after() -> TestResult {
+    for was_broken in [false, true] {
+        let setup = setup(json!({ "revert_broken": true }))?;
+        let ahead = setup.world.change(&setup.bob, "acme", "core", Some(setup.base), &[("x", Some("x\n"))])?;
+        setup.land(&setup.bob, ahead)?;
+        setup.settle(|holds| was_broken && holds("x"))?;
+        let tip = setup.tip()?.0;
+        let back = json!({ "name": "heads/main", "target": setup.base, "expected": tip, "force": true });
+        setup.world.call(&setup.alice, "ref.set", at(back))?;
+        for name in ["fine", "broken"] {
+            let change = setup.world.change(&setup.bob, "acme", "core", Some(setup.base), &[(name, Some("x\n"))])?;
+            setup.land(&setup.bob, change)?;
+            setup.settle(|holds| holds("broken"))?;
+        }
+        let (_, tree) = setup.tip()?;
+        assert!(setup.holds(&tree, "fine")?);
+        assert!(!setup.holds(&tree, "broken")?, "it was not undone; broken before: {was_broken}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_queue_goes_on_after_its_repository_was_put_away() -> TestResult {
+    let setup = setup(json!({ "merge_queue": true }))?;
+    let numbers = [
+        setup.review(&setup.bob, &[("a", Some("text\n"))])?,
+        setup.review(&setup.bob, &[("b", Some("text\n"))])?,
+    ];
+    for number in numbers {
+        setup.queue(&setup.bob, number)?;
+        setup.world.service.work_on_branches(setup.world.now())?;
+    }
+    for archived in [true, false] {
+        setup.world.call(&setup.alice, "repo.update", at(json!({ "archived": archived })))?;
+        if archived {
+            assert_eq!(setup.settle(|_| false)?, []);
+        }
+    }
+    setup.settle(|_| false)?;
+    for number in numbers {
+        assert_eq!(setup.state(number)?, ("landed".to_string(), String::new()));
+    }
+    Ok(())
+}

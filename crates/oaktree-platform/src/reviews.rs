@@ -18,6 +18,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 
 const REVIEWS: &str = "repo.reviews";
 const COMMENTS: &str = "repo.review_comments";
@@ -172,11 +173,12 @@ pub fn open_comments(
     number: u64,
 ) -> Result<usize, PlatformError> {
     let prefix = format!("{}/", numbered(repo_id, number));
-    let all: Vec<(String, ReviewComment)> = tx.list(COMMENTS, &prefix, None, usize::MAX)?;
-    Ok(all
-        .iter()
-        .filter(|(_, c)| c.reply_to.is_none() && c.resolved_by.is_none())
-        .count())
+    let mut open = 0;
+    tx.each(COMMENTS, &prefix, None, usize::MAX, |_, comment: ReviewComment, _| {
+        open += usize::from(comment.reply_to.is_none() && comment.resolved_by.is_none());
+        ControlFlow::Continue(())
+    })?;
+    Ok(open)
 }
 
 pub fn close_covered(

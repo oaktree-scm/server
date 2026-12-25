@@ -1,10 +1,15 @@
 use oaktree_core::RepoPath;
+use oaktree_crypto::ObjectId;
+use oaktree_mount::LiveMount;
+use oaktree_storage::{ObjectSource, Past, RawCasWireFrame, SegmentCas, SegmentCasConfig, StorageError};
 use oaktree_testing::Any;
 use oaktree_testing::disk::{Dice, Disk, seed};
-use oaktree_workspace::{Act, CommitOptions, Workspace, WorkspaceError};
+use oaktree_workspace::{Act, CommitOptions, Workspace, WorkspaceConfig, WorkspaceError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -34,6 +39,88 @@ enum Step {
     Delete(String),
     Abort,
     Tidy,
+    Land,
+}
+
+struct Far(SegmentCas);
+
+impl ObjectSource for Far {
+    fn fetch(
+        &self,
+        wanted: &[ObjectId],
+        keep: &mut dyn FnMut(&[RawCasWireFrame]) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        let frames: Result<Vec<_>, _> = wanted.iter().map(|id| self.0.get_raw_wire_frame(id)).collect();
+        keep(&frames?)
+    }
+
+    fn past(&self, _: &ObjectId, _: usize) -> Result<Option<Past>, StorageError> {
+        Ok(None)
+    }
+}
+
+struct Place {
+    root: PathBuf,
+    far: Option<Arc<Far>>,
+    mount: Option<LiveMount>,
+}
+
+impl Place {
+    fn kept(root: &Path) -> PathBuf {
+        root.with_file_name(".work.oak")
+    }
+
+    fn new(root: PathBuf, disk: &Path, far: Option<Arc<Far>>) -> Any<Self> {
+        if far.is_some() {
+            Workspace::create_virtual(&root, &WorkspaceConfig::local("ana"), "main")?;
+            let kept = Self::kept(&root);
+            copy_all(&kept, &disk.join("kept"))?;
+            fs::remove_dir_all(&kept)?;
+            symlink(disk.join("kept"), kept)?;
+        } else {
+            drop(Workspace::init(&root, "ana", "main", false)?);
+        }
+        Self::at(root, far)
+    }
+
+    fn at(root: PathBuf, far: Option<Arc<Far>>) -> Any<Self> {
+        let mut place = Self { root, far, mount: None };
+        place.start()?;
+        Ok(place)
+    }
+
+    fn twin(&self, root: PathBuf) -> Any<Self> {
+        if self.far.is_some() {
+            copy_all(&Self::kept(&self.root), &Self::kept(&root))?;
+            fs::create_dir(&root)?;
+        } else {
+            copy_all(&self.root, &root)?;
+        }
+        Self::at(root, self.far.clone())
+    }
+
+    fn start(&mut self) -> Any<()> {
+        let Some(far) = &self.far else {
+            return Ok(());
+        };
+        let view = Self::kept(&self.root).join("view");
+        let cas = SegmentCas::open(view.join("objects"), SegmentCasConfig::default())?;
+        cas.upstream().install(Arc::clone(far) as Arc<dyn ObjectSource>);
+        self.mount = Some(LiveMount::start(Arc::new(cas), &view, &self.root, |_, _| {})?);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some(mount) = self.mount.take() {
+            let _after_a_cut = mount.stop();
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 fn files_below(root: &Path, dir: &Path, into: &mut Files) -> Any<()> {
@@ -61,9 +148,12 @@ fn copy_all(from: &Path, to: &Path) -> Any<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
+        let what = entry.file_type()?;
+        if what.is_dir() {
             copy_all(&entry.path(), &to.join(entry.file_name()))?;
-        } else {
+        } else if what.is_symlink() {
+            symlink(fs::read_link(entry.path())?, to.join(entry.file_name()))?;
+        } else if what.is_file() {
             fs::copy(entry.path(), to.join(entry.file_name()))?;
         }
     }
@@ -110,13 +200,13 @@ fn some_edits(files: &Files, round: usize, dice: &mut Dice) -> Files {
         .collect()
 }
 
-fn choose(kept: &Kept, is_pending: bool, round: usize, dice: &mut Dice) -> Step {
+fn choose(kept: &Kept, is_pending: bool, sides: usize, round: usize, dice: &mut Dice) -> Step {
     if is_pending {
         return Step::Abort;
     }
     let all = branches(kept);
     let any = |dice: &mut Dice| all.get(dice.below(all.len())).cloned().unwrap_or_default();
-    match dice.below(24) {
+    match dice.below(sides) {
         0..=8 => Step::Commit,
         9 | 10 => Step::Branch(format!("b{round}")),
         11..=13 => Step::Switch(any(dice)),
@@ -128,18 +218,19 @@ fn choose(kept: &Kept, is_pending: bool, round: usize, dice: &mut Dice) -> Step 
         20 => Step::Redo,
         21 => Step::Restore,
         22 => Step::Delete(any(dice)),
-        _ => Step::Tidy,
+        23 => Step::Tidy,
+        _ => Step::Land,
     }
 }
 
-fn take(root: &Path, step: &Step, edits: &Files, round: usize) -> Result<Workspace, WorkspaceError> {
+fn take(place: &Place, step: &Step, edits: &Files, round: usize) -> Result<Workspace, WorkspaceError> {
     let now = round as i64 + 1;
     let act = Act {
         signer: None,
         timestamp_ns: now,
         dry_run: false,
     };
-    let mut ws = Workspace::open(root)?;
+    let mut ws = Workspace::open(&place.root)?;
     match step {
         Step::Commit => ws.commit(CommitOptions::new(&format!("round {round}"), now)).map(drop),
         Step::Branch(name) => ws.switch(name, true, now, false).map(drop),
@@ -157,8 +248,20 @@ fn take(root: &Path, step: &Step, edits: &Files, round: usize) -> Result<Workspa
         Step::Delete(name) => ws.delete_branch(name, true, now, false).map(drop),
         Step::Abort => ws.abort_operation(now, false).map(drop),
         Step::Tidy => ws.tidy(now - TWO_MONTHS_NS).map(drop),
+        Step::Land => land(&ws, place, round),
     }?;
     Ok(ws)
+}
+
+fn land(ws: &Workspace, place: &Place, round: usize) -> Result<(), WorkspaceError> {
+    if let Some(far) = &place.far {
+        for id in ws.cas().ids() {
+            if !far.0.contains(&id) {
+                far.0.receive(&[ws.cas().get_raw_wire_frame(&id)?])?;
+            }
+        }
+    }
+    ws.set_tracking_ref(&format!("remote/r{round}"), ws.current_head()?, round as i64)
 }
 
 fn check_contents(ws: &Workspace, seen: &Files) -> Any<()> {
@@ -185,32 +288,36 @@ fn differing<'a>(want: &'a Files, seen: &'a Files, loose: impl Fn(&str) -> bool)
     all.into_iter().filter(|path| want.get(*path) != seen.get(*path) && !loose(path)).collect()
 }
 
-fn survive(seed: u64) -> Any<()> {
+fn survive(seed: u64, is_virtual: bool) -> Any<()> {
     let (disk, mut dice) = (Disk::new()?, Dice::new(seed));
-    let root = disk.path().join("work");
-    drop(Workspace::init(&root, "ana", "main", false)?);
+    let elsewhere = tempfile::tempdir()?;
+    let root = if is_virtual { elsewhere.path() } else { disk.path() }.join("work");
+    let far = SegmentCas::open(elsewhere.path().join("far"), SegmentCasConfig::default())?;
+    let mut place = Place::new(root.clone(), disk.path(), is_virtual.then(|| Arc::new(Far(far))))?;
+    disk.sync_everything();
+    let sides = if is_virtual { 29 } else { 24 };
     let first = some_edits(&Files::new(), 0, &mut dice);
     write_all(&root, &first)?;
-    drop(take(&root, &Step::Commit, &Files::new(), 0)?);
+    drop(take(&place, &Step::Commit, &Files::new(), 0)?);
     let mut typical = Duration::from_millis(40);
     let mut loose: BTreeSet<String> = first.into_keys().collect();
     let (mut done, mut cut_short, mut taken) = (0, 0, 0);
     for round in 1..=ROUNDS {
         let twin = tempfile::tempdir()?;
         let own = twin.path().join("work");
-        copy_all(&root, &own)?;
+        let double = place.twin(own.clone())?;
         let (before, is_pending) = {
             let ws = Workspace::open(&own)?;
             (kept(&ws)?, ws.state().pending.is_some())
         };
-        let step = choose(&before, is_pending, round, &mut dice);
+        let step = choose(&before, is_pending, sides, round, &mut dice);
         let edits = match step {
             Step::Commit | Step::Stash | Step::Restore => some_edits(&files_in(&own)?, round, &mut dice),
             _ => Files::new(),
         };
         write_all(&own, &edits)?;
         let files_before = files_in(&own)?;
-        let expected = match take(&own, &step, &edits, round) {
+        let expected = match take(&double, &step, &edits, round) {
             Ok(ws) => Ok(kept(&ws)?),
             Err(refused) => Err(refused.to_string()),
         };
@@ -231,7 +338,7 @@ fn survive(seed: u64) -> Any<()> {
                 });
             }
             let started = Instant::now();
-            let outcome = take(&root, &step, &edits, round).map(drop);
+            let outcome = take(&place, &step, &edits, round).map(drop);
             typical = (typical * 3 + started.elapsed()) / 4;
             is_over.store(true, Ordering::Relaxed);
             outcome
@@ -242,12 +349,15 @@ fn survive(seed: u64) -> Any<()> {
         }
         let told = format!("seed {seed}, round {round}, {step:?}, end {end}, {outcome:?}");
         if has_crashed {
-            if dice.below(4) == 0 {
-                disk.go_on_without_loss();
-            } else {
+            is_settled = dice.below(4) != 0;
+            if is_settled {
+                place.stop();
                 disk.power_on(&mut dice);
-                is_settled = true;
+            } else {
+                disk.go_on_without_loss();
+                place.stop();
             }
+            place.start().map_err(|e| format!("{told}: it does not mount: {e}"))?;
         }
         let ws = Workspace::open(&root).map_err(|e| format!("{told}: it does not open: {e}"))?;
         let (now, seen) = (kept(&ws)?, files_in(&root)?);
@@ -291,5 +401,10 @@ fn survive(seed: u64) -> Any<()> {
 
 #[test]
 fn a_workspace_survives_kills_and_power_cuts_during_any_command() -> Any<()> {
-    survive(seed())
+    survive(seed(), false)
+}
+
+#[test]
+fn a_virtual_checkout_survives_kills_and_power_cuts_during_any_command() -> Any<()> {
+    survive(seed(), true)
 }

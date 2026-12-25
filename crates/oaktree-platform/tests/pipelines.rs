@@ -428,3 +428,117 @@ fn a_log_grows_only_in_order_and_only_so_far() -> TestResult {
     assert!(!log.contains("too early") && !log.contains("xx"), "{log}");
     Ok(())
 }
+
+fn core(extra: Value) -> Value {
+    let mut all = json!({ "org": "acme", "repo": "core" });
+    if let (Value::Object(all), Value::Object(extra)) = (&mut all, extra) {
+        all.extend(extra);
+    }
+    all
+}
+
+#[test]
+fn work_waits_while_a_repository_is_put_away_and_goes_on_afterwards() -> TestResult {
+    let Setup { world, alice, .. } = setup()?;
+    let one = runner(&world, &alice, "one", false)?;
+    let repo = world.call(&alice, "repo.get", core(json!({})))?;
+    let id = repo["id"].as_str().unwrap_or_default().to_string();
+    let archive = |archived: bool| {
+        world.call(&alice, "repo.update", core(json!({ "archived": archived }))).map(|_| ())
+    };
+    let remove = |gone: bool| {
+        if gone {
+            return world.call(&alice, "repo.delete", core(json!({}))).map(|_| ());
+        }
+        let back = json!({ "org": "acme", "repo_id": id });
+        world.call(&alice, "repo.restore", back).map(|_| ())
+    };
+    let ways: [&dyn Fn(bool) -> Result<(), PlatformError>; 2] = [&archive, &remove];
+    for put_away in ways {
+        for is_running in [false, true] {
+            let held = if is_running { one.lease(&world)? } else { None };
+            put_away(true)?;
+            assert!(one.lease(&world)?.is_none(), "a job of a repository that is away was given out");
+            world.advance(600);
+            world.service.reclaim_lost_jobs(world.now())?;
+            if let Some(held) = &held {
+                assert_eq!(kind_of(one.end(&world, held, 0)), Some(ErrorKind::Conflict));
+            }
+            put_away(false)?;
+        }
+    }
+    let unit = one.need(&world)?;
+    assert_eq!(unit.job.name, "unit");
+    one.end(&world, &unit, 0)?;
+    let pack = one.need(&world)?;
+    one.end(&world, &pack, 0)?;
+    assert_eq!(run_state(&world, &alice, 1)?, "passed");
+    Ok(())
+}
+
+#[test]
+fn a_moved_repository_takes_its_jobs_and_secrets_along() -> TestResult {
+    let Setup { world, alice, .. } = setup()?;
+    let old = runner(&world, &alice, "old", false)?;
+    let held = old.need(&world)?;
+    let next = world.change(&alice, "acme", "core", Some(held.job.change), &[("x", Some("x\n"))])?;
+    land(&world, &alice, next)?;
+    world.call(&alice, "org.create", json!({ "slug": "other" }))?;
+    world.call(&alice, "repo.transfer", core(json!({ "to_org": "other" })))?;
+    assert!(old.lease(&world)?.is_none(), "the old organization's runner got a job");
+    assert_eq!(kind_of(old.end(&world, &held, 0)), Some(ErrorKind::Conflict));
+    let running: Vec<(String, Value)> =
+        world.service.catalog().list_domain_json("sys.jobs_running", "")?;
+    assert_eq!(running, []);
+    let waiting: Vec<(String, QueuedJob)> = world.service.catalog().list_domain_json(JOB_QUEUE, "")?;
+    let org = world.call(&alice, "org.get", json!({ "org": "other" }))?;
+    let org = org["id"].as_str().or(org["org"]["id"].as_str()).unwrap_or("none").to_string();
+    assert_eq!(waiting.len(), 2);
+    assert!(waiting.iter().all(|(place, _)| place.contains(&org)), "{waiting:?}");
+    Ok(())
+}
+
+#[test]
+fn running_everything_again_really_does() -> TestResult {
+    let Setup { world, alice, .. } = setup()?;
+    let one = runner(&world, &alice, "one", false)?;
+    for _ in 0..2 {
+        let job = one.need(&world)?;
+        one.end(&world, &job, 0)?;
+    }
+    assert_eq!(run_state(&world, &alice, 1)?, "passed");
+    world.call(&alice, "run.retry", core(json!({ "number": 1 })))?;
+    assert!(one.lease(&world)?.is_none(), "a passed job ran again without being asked to");
+    world.call(&alice, "run.retry", core(json!({ "number": 1, "all": true })))?;
+    let unit = one.need(&world)?;
+    assert_eq!(unit.job.name, "unit");
+    one.end(&world, &unit, 1)?;
+    let again = one.need(&world)?;
+    one.end(&world, &again, 1)?;
+    assert_eq!(run_state(&world, &alice, 1)?, "failed");
+    Ok(())
+}
+
+#[test]
+fn a_job_that_reads_very_many_files_can_always_report() -> TestResult {
+    let Setup { world, alice, base, .. } = setup()?;
+    let one = runner(&world, &alice, "one", false)?;
+    let folder = "a-rather-long-folder-name/".repeat(5);
+    let files: Vec<String> = (0..100_000).map(|n| format!("{folder}{n}")).collect();
+    let mut seen = report(0);
+    seen.observed = Some(serde_json::from_value(json!({ "files": files, "directories": [""] }))?);
+    let mut last = base;
+    for round in 0..4 {
+        let unit = one.need(&world)?;
+        assert_eq!(unit.job.name, "unit");
+        one.finish(&world, &unit, &seen, &one.who.key)?;
+        let shown = world.call(&alice, "run.get", core(json!({ "number": round + 1 })))?;
+        assert!(shown.to_string().len() < 100_000, "the list is shown with every run");
+        let pack = one.need(&world)?;
+        one.end(&world, &pack, 0)?;
+        let name = format!("new-{round}");
+        last = world.change(&alice, "acme", "core", Some(last), &[(&name, Some("x\n"))])?;
+        land(&world, &alice, last)?;
+    }
+    Ok(())
+}

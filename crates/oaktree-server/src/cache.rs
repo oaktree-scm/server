@@ -5,7 +5,7 @@ use crate::listen::{self, Doors, Greeting};
 use crate::seats::{Seats, neighborhood};
 use crate::streams::{Flow, HELD_PARTS, flow};
 use crate::health::{METRICS_TYPE, certificate_measure, free_measure, live};
-use crate::metrics::{Metrics, count, counter, gauge};
+use crate::metrics::{Metrics, count, counter, gauge, method_name};
 use crate::tls::{CertificateFiles, Certificates};
 use crate::{ServerError, first_trouble};
 use axum::Router;
@@ -452,12 +452,12 @@ async fn pass_on(
 }
 
 async fn around(State(cache): State<Arc<Cache>>, request: Request, next: Next) -> Response {
-    let (started, method) = (Instant::now(), request.method().clone());
+    let (started, method) = (Instant::now(), method_name(request.method()));
     let route = request.extensions().get::<MatchedPath>().cloned();
     let response = next.run(request).await;
     let route = route.as_ref().map_or("none", MatchedPath::as_str);
     let status = response.status().as_u16();
-    cache.metrics.record(method.as_str(), route, status, started.elapsed());
+    cache.metrics.record(method, route, status, started.elapsed());
     response
 }
 

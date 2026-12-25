@@ -102,6 +102,15 @@ fn load_queue(tx: &mut Transaction, repo_id: &str, branch: &str) -> Result<Queue
     Ok(tx.get(QUEUES, &queue_place(repo_id, branch))?.unwrap_or_default())
 }
 
+pub fn take_up_queues(tx: &mut Transaction, repo_id: &str) -> Result<(), PlatformError> {
+    let all: Vec<(String, Queue)> = tx.list(QUEUES, &queue_place(repo_id, ""), None, usize::MAX)?;
+    for (place, _) in all {
+        let branch = place[repo_id.len() + 1..].to_string();
+        ask(tx, repo_id, &BranchWork::Queue(branch))?;
+    }
+    Ok(())
+}
+
 fn save_queue(
     tx: &mut Transaction,
     repo_id: &str,

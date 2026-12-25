@@ -17,6 +17,7 @@ use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::ops::ControlFlow;
 
 const LANDINGS: &str = "repo.landings";
 const HEALTH: &str = "repo.branch_health";
@@ -121,6 +122,18 @@ fn save_breakage(
     Ok(tx.put(BREAKAGES, &numbered(repo_id, breakage.number), breakage)?)
 }
 
+pub fn take_up_breakages(tx: &mut Transaction, repo_id: &str) -> Result<(), PlatformError> {
+    let mut open = Vec::new();
+    tx.each(BREAKAGES, &format!("{repo_id}/"), None, usize::MAX, |_, held: Breakage, _| {
+        let is_undone = held.undone_by.is_some() || held.note.is_some();
+        if !held.state.is_over() || (held.undo_it && held.culprit.is_some() && !is_undone) {
+            open.push(held.number);
+        }
+        ControlFlow::Continue(())
+    })?;
+    open.into_iter().try_for_each(|number| ask(tx, repo_id, &BranchWork::Breakage(number)))
+}
+
 fn suspects(
     tx: &mut Transaction,
     repo_id: &str,
@@ -200,6 +213,19 @@ impl PlatformService {
             let place = format!("{repo_id}/{}/{}", run.pipeline, run.branch);
             let mut health: Health = tx.get(HEALTH, &place)?.unwrap_or_default();
             let engine = self.engine();
+            let Some(tip) = tx.ref_target(repo_id, &run.branch)? else {
+                return Ok(());
+            };
+            if !engine.is_ancestor(&run.change, &tip)? {
+                return Ok(());
+            }
+            for known in [&mut health.good, &mut health.broken] {
+                if let Some(change) = known
+                    && !engine.is_ancestor(change, &tip)?
+                {
+                    *known = None;
+                }
+            }
             match run.state {
                 CheckState::Passed => {
                     if let Some(broken) = &health.broken

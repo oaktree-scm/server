@@ -1,5 +1,5 @@
 use crate::buffers::{Buffers, Hold};
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, method_name};
 use crate::tls::Certificates;
 use crate::traces::Traces;
 use crate::now_ns;
@@ -372,7 +372,7 @@ impl<G: Unpin> HttpBody for Held<G> {
 
 pub async fn around(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let started = Instant::now();
-    let method = request.method().clone();
+    let method = method_name(request.method());
     let trace = app.traces.begin(request.headers());
     let route = request
         .extensions()
@@ -396,9 +396,9 @@ pub async fn around(State(app): State<Arc<App>>, request: Request, next: Next) -
     };
     let status = response.status().as_u16();
     let took = started.elapsed();
-    app.metrics.record(method.as_str(), &route, status, took);
-    app.traces.end(trace, method.as_str(), &route, status);
-    tracing::debug!(%method, route, status, took_us = took.as_micros() as u64, "request");
+    app.metrics.record(method, &route, status, took);
+    app.traces.end(trace, method, &route, status);
+    tracing::debug!(method, route, status, took_us = took.as_micros() as u64, "request");
     let headers = response.headers_mut();
     let mut set = |name: &'static str, value: HeaderValue| {
         headers.entry(name).or_insert(value);

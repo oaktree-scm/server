@@ -1,4 +1,5 @@
 use crate::operation::{Cx, Page, Run, emit_event, list_page};
+use crate::repos::require_repo;
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{
     Action, Caller, Permit, ReadArtifacts, RepoName, RepoRef, Ttl, WriteArtifacts, random_id,
@@ -18,8 +19,11 @@ const UPLOAD_WINDOW: Ttl = Ttl::hours(24);
 pub const LARGEST_MANIFEST: usize = 4 * 1024 * 1024;
 const LARGEST_BLOB: u64 = 1 << 38;
 const MOST_PARTS: usize = 100_000;
+const PARTS_AT_ONCE: usize = 32;
+const LONGEST_TYPE: usize = 255;
+const LARGEST_ANNOTATIONS: usize = 16 * 1024;
 pub const DEFAULT_IMAGE: &str = "main";
-const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+pub const INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const DOCKER_INDEX: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 const IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
 const DOCKER_IMAGE: &str = "application/vnd.docker.distribution.manifest.v2+json";
@@ -278,6 +282,9 @@ impl PlatformService {
                 "what arrived has digest {found}, not {digest}"
             )));
         }
+        let repo_id =
+            self.with_upload(caller, name, id, now_ns, |_, permit, _, _| Ok(permit.target().id.clone()))?;
+        self.keep_parts(&repo_id, &parts, now_ns)?;
         self.with_upload(caller, name, id, now_ns, |tx, permit, place, upload| {
             if upload.parts != parts {
                 return Err(PlatformError::Conflict("the upload is still changing".to_string()));
@@ -287,11 +294,35 @@ impl PlatformService {
                 size,
                 parts: parts.clone(),
             };
-            self.keep_blobs(tx, &permit.target().id, &parts, now_ns)?;
-            tx.put(BLOBS, &blob_place(&permit.target().id, digest)?, &blob)?;
+            self.keep_layer(tx, &permit.target().id, &blob)?;
             tx.delete(UPLOADS, place)?;
             Ok(blob)
         })
+    }
+
+    fn keep_parts(
+        &self,
+        repo_id: &str,
+        parts: &[ObjectId],
+        now_ns: i64,
+    ) -> Result<(), PlatformError> {
+        for some in parts.chunks(PARTS_AT_ONCE) {
+            self.catalog().transact(|tx| self.keep_blobs(tx, repo_id, some, now_ns))?;
+        }
+        Ok(())
+    }
+
+    fn keep_layer(
+        &self,
+        tx: &mut Transaction,
+        repo_id: &str,
+        blob: &ImageBlob,
+    ) -> Result<(), PlatformError> {
+        if load_blob(tx, repo_id, &blob.digest)?.is_none() {
+            let repo = require_repo(tx, repo_id)?;
+            self.count_stored(tx, &repo, blob.size)?;
+        }
+        Ok(tx.put(BLOBS, &blob_place(repo_id, &blob.digest)?, blob)?)
     }
 
     pub fn cancel_image_upload(
@@ -312,16 +343,23 @@ impl PlatformService {
         digest: &str,
         now_ns: i64,
     ) -> Result<bool, PlatformError> {
-        let (mounted, _) = self.catalog().transact(|tx| -> Result<_, PlatformError> {
+        let find = |tx: &mut Transaction| -> Result<Option<(String, ImageBlob)>, PlatformError> {
             let permit = self.image_permit::<WriteArtifacts>(tx, caller, name, now_ns)?;
             let Ok(source) = self.image_permit::<ReadArtifacts>(tx, caller, from, now_ns) else {
+                return Ok(None);
+            };
+            let blob = load_blob(tx, &source.target().id, digest)?;
+            Ok(blob.map(|blob| (permit.target().id.clone(), blob)))
+        };
+        let Some((repo_id, blob)) = self.catalog().look(find)? else {
+            return Ok(false);
+        };
+        self.keep_parts(&repo_id, &blob.parts, now_ns)?;
+        let (mounted, _) = self.catalog().transact(|tx| -> Result<_, PlatformError> {
+            let Some((repo_id, blob)) = find(tx)? else {
                 return Ok(false);
             };
-            let Some(blob) = load_blob(tx, &source.target().id, digest)? else {
-                return Ok(false);
-            };
-            self.keep_blobs(tx, &permit.target().id, &blob.parts, now_ns)?;
-            tx.put(BLOBS, &blob_place(&permit.target().id, digest)?, &blob)?;
+            self.keep_layer(tx, &repo_id, &blob)?;
             Ok(true)
         })?;
         Ok(mounted)
@@ -384,6 +422,24 @@ impl PlatformService {
         if let Some(subject) = &parsed.subject {
             check_digest(&subject.digest)?;
         }
+        let artifact_type = parsed
+            .artifact_type
+            .clone()
+            .or_else(|| parsed.config.as_ref().map(|config| config.media_type.clone()));
+        if artifact_type.as_ref().is_some_and(|text| text.len() > LONGEST_TYPE) {
+            return Err(refuse(format!("its type is longer than {LONGEST_TYPE} characters")));
+        }
+        if parsed.subject.is_some()
+            && serde_json::to_vec(&parsed.annotations)?.len() > LARGEST_ANNOTATIONS
+        {
+            return Err(refuse(format!(
+                "annotations of what belongs to another image may take {LARGEST_ANNOTATIONS} bytes"
+            )));
+        }
+        let sponsor = self.catalog().look(|tx| -> Result<_, PlatformError> {
+            Ok(self.image_permit::<WriteArtifacts>(tx, caller, name, now_ns)?.sponsor())
+        })?;
+        self.count_upload(&sponsor, raw.len() as u64, now_ns)?;
         let blob = self.cas().put_blob_bytes(raw)?;
         let (manifest, _) = self.catalog().transact(|tx| -> Result<_, PlatformError> {
             let permit = self.image_permit::<WriteArtifacts>(tx, caller, name, now_ns)?;
@@ -403,9 +459,7 @@ impl PlatformService {
             let manifest = ImageManifest {
                 digest: digest.clone(),
                 media_type: media_type.clone(),
-                artifact_type: parsed.artifact_type.clone().or_else(|| {
-                    parsed.config.as_ref().map(|config| config.media_type.clone())
-                }),
+                artifact_type: artifact_type.clone(),
                 size: raw.len() as u64,
                 blob,
                 subject: parsed.subject.as_ref().map(|subject| subject.digest.clone()),
@@ -414,6 +468,10 @@ impl PlatformService {
             };
             self.keep_blobs(tx, repo_id, &[blob], now_ns)?;
             let own = image_place(repo_id, name.image, check_digest(&digest)?);
+            if tx.version_of(MANIFESTS, &own)?.is_none() {
+                let repo = require_repo(tx, repo_id)?;
+                self.count_stored(tx, &repo, manifest.size)?;
+            }
             tx.put(MANIFESTS, &own, &manifest)?;
             if let Some(subject) = &manifest.subject {
                 let listing = format!("{}/{}", check_digest(subject)?, check_digest(&digest)?);
@@ -476,21 +534,18 @@ impl PlatformService {
         name: ImageName<'_>,
         subject: &str,
         artifact_type: Option<&str>,
+        after: Option<&str>,
         now_ns: i64,
-    ) -> Result<Value, PlatformError> {
+    ) -> Result<Page<Value>, PlatformError> {
         let listing = format!("{}/", check_digest(subject)?);
-        let all: Vec<(String, Value)> =
-            self.catalog().look(|tx| -> Result<_, PlatformError> {
-                let permit = self.image_permit::<ReadArtifacts>(tx, caller, name, now_ns)?;
-                let prefix = image_place(&permit.target().id, name.image, &listing);
-                Ok(tx.list(REFERRERS, &prefix, None, 1000)?)
-            })?;
-        let manifests: Vec<Value> = all
-            .into_iter()
-            .map(|(_, entry)| entry)
-            .filter(|entry| artifact_type.is_none_or(|wanted| entry["artifactType"] == wanted))
-            .collect();
-        Ok(json!({ "schemaVersion": 2, "mediaType": INDEX, "manifests": manifests }))
+        let after = after.map(check_digest).transpose()?;
+        self.catalog().look(|tx| -> Result<_, PlatformError> {
+            let permit = self.image_permit::<ReadArtifacts>(tx, caller, name, now_ns)?;
+            let prefix = image_place(&permit.target().id, name.image, &listing);
+            list_page(tx, REFERRERS, &prefix, after, None, |entry: &Value| {
+                artifact_type.is_none_or(|wanted| entry["artifactType"] == wanted)
+            })
+        })
     }
 
     pub fn image_tags(

@@ -88,7 +88,8 @@ pub async fn missing(
 ) -> Result<Response, Refusal> {
     let (parts, body) = request.into_parts();
     let admitted = app.admit(&parts, Access::SignedIn).await?;
-    let (bytes, _hold) = json_body(&app, app.hold(&admitted), &parts.headers, body).await?;
+    let (bytes, _hold) =
+        json_body(&app, app.hold(&admitted), &parts.headers, body, usize::MAX).await?;
     let ids: Vec<ObjectId> =
         serde_json::from_slice(&bytes).map_err(|e| Refusal::invalid(e.to_string()))?;
     if ids.len() > LARGEST_FETCH {
@@ -170,7 +171,8 @@ pub async fn fetch(
 ) -> Result<Response, Refusal> {
     let (parts, body) = request.into_parts();
     let admitted = app.admit(&parts, Access::AnyoneMayRead).await?;
-    let (bytes, mut hold) = json_body(&app, app.hold(&admitted), &parts.headers, body).await?;
+    let (bytes, mut hold) =
+        json_body(&app, app.hold(&admitted), &parts.headers, body, usize::MAX).await?;
     let mut request: FetchRequest =
         serde_json::from_slice(&bytes).map_err(|e| Refusal::invalid(e.to_string()))?;
     let wanted = Arc::new(Wanted {

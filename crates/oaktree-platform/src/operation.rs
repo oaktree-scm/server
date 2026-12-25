@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::marker::PhantomData;
+use std::ops::ControlFlow;
 use url::form_urlencoded::Serializer;
 
 const IDEMPOTENCY: &str = "log.idempotency";
@@ -737,6 +738,17 @@ impl<T: JsonSchema> JsonSchema for Changes<T> {
     }
 }
 
+const LARGEST_ANSWER: usize = 8 << 20;
+const LARGEST_INPUT: usize = 1 << 20;
+const LARGE_INPUTS: [&str; 4] =
+    ["change.commit", "change.land", "runner.finish", "runner.write_log"];
+
+impl Spec {
+    pub fn largest_input(&self) -> usize {
+        if LARGE_INPUTS.contains(&self.name) { usize::MAX } else { LARGEST_INPUT }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Page<T> {
     pub items: Vec<T>,
@@ -777,23 +789,23 @@ pub fn list_page<T: DeserializeOwned>(
     mut keep: impl FnMut(&T) -> bool,
 ) -> Result<Page<T>, PlatformError> {
     let size = Page::<T>::size(limit);
-    let mut found: Vec<(String, T)> = Vec::new();
-    let mut cursor = after.map(|key| format!("{prefix}{key}"));
-    while found.len() <= size {
-        let batch: Vec<(String, T)> = tx.list(space, prefix, cursor.as_deref(), size + 1)?;
-        let last = batch.len() <= size;
-        cursor = batch.last().map(|(key, _)| key.clone());
-        found.extend(
-            batch
-                .into_iter()
-                .filter(|(_, item)| keep(item))
-                .map(|(key, item)| (key[prefix.len()..].to_string(), item)),
-        );
-        if last {
-            break;
+    let after = after.map(|key| format!("{prefix}{key}"));
+    let (mut items, mut held) = (Vec::new(), 0);
+    let (mut last, mut next) = (None, None);
+    tx.each(space, prefix, after.as_deref(), size + 1, |key, item: T, bytes| {
+        if !keep(&item) {
+            return ControlFlow::Continue(());
         }
-    }
-    Ok(Page::from_keyed(found, size))
+        if items.len() == size || (held + bytes > LARGEST_ANSWER && !items.is_empty()) {
+            next = last.take();
+            return ControlFlow::Break(());
+        }
+        held += bytes;
+        items.push(item);
+        last = Some(key[prefix.len()..].to_string());
+        ControlFlow::Continue(())
+    })?;
+    Ok(Page { items, next })
 }
 
 #[macro_export]

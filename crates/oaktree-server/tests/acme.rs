@@ -8,8 +8,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oaktree_client::{Call, Client, Identity, Transport};
 use oaktree_crypto::{CHALLENGE_PROTOCOL, TrustedRoots, sha256_hex};
+use oaktree_server::backing::found_cluster;
 use oaktree_server::config::{Acme, Config, Tls};
 use oaktree_server::{Node, ServerError};
+use oaktree_testing::together::clustered;
 use oaktree_testing::{Any, free_address};
 use rcgen::{BasicConstraints, CertificateParams, CertificateSigningRequestParams, IsCa, Issuer, KeyPair};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -264,11 +266,8 @@ async fn answers(address: SocketAddr, roots: &TrustedRoots, transport: Transport
     Err(format!("no answer: {last:?}").into())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_server_gets_its_own_certificate_and_keeps_it() -> Any<()> {
+async fn authority(address: SocketAddr) -> Any<(Arc<Authority>, TrustedRoots, String)> {
     drop(tracing_subscriber::fmt().with_test_writer().try_init());
-    let dir = tempfile::tempdir()?;
-    let address = free_address()?;
     let key = KeyPair::generate()?;
     let mut root = CertificateParams::new(Vec::new())?;
     root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -287,8 +286,22 @@ async fn a_server_gets_its_own_certificate_and_keeps_it() -> Any<()> {
         .route("/{what}", post(act))
         .with_state(Arc::clone(&authority));
     tokio::spawn(async move { axum::serve(listener, router).await });
+    Ok((authority, roots, format!("{url}/directory")))
+}
 
-    let directory = format!("{url}/directory");
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_gets_its_own_certificate_and_keeps_it() -> Any<()> {
+    let dir = tempfile::tempdir()?;
+    let address = free_address()?;
+    let (authority, roots, directory) = authority(address).await?;
+    let trying = Config {
+        tls: Some(Tls::Development),
+        ..config(dir.path(), address, &directory)
+    };
+    let node = Node::start(trying).await?;
+    let from_a_wrong_clock = json!({ "not_before_ns": i64::MAX / 2, "failures": 1 });
+    node.app.service.catalog().transact(|tx| tx.put("sys.tls", "turn", &from_a_wrong_clock))?;
+    node.stop().await;
     let node = Node::start(config(dir.path(), address, &directory)).await?;
     answers(address, &roots, Transport::Http2).await?;
     answers(address, &roots, Transport::Http3).await?;
@@ -300,6 +313,42 @@ async fn a_server_gets_its_own_certificate_and_keeps_it() -> Any<()> {
     answers(address, &roots, Transport::Http2).await?;
     assert_eq!(authority.with(|seen| (seen.accounts, seen.orders)), (1, 1));
     node.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn servers_together_get_one_certificate_for_all() -> Any<()> {
+    let (first, second) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (address, other) = (free_address()?, free_address()?);
+    let (authority, roots, directory) = authority(address).await?;
+    let alone = config(first.path(), address, &directory);
+    let trying = Config {
+        tls: Some(Tls::Development),
+        ..alone.clone()
+    };
+    Node::start(trying).await?.stop().await;
+    let founding = Config {
+        cluster: Some(clustered(&[])?),
+        ..alone
+    };
+    found_cluster(&founding).await?;
+    let node = Node::start(founding.clone()).await?;
+    answers(address, &roots, Transport::Http2).await?;
+
+    let mut together = clustered(&[])?;
+    together.join.extend(founding.cluster.as_ref().map(|own| own.listen.to_string()));
+    let joining = Config {
+        cluster: Some(together),
+        public_url: founding.public_url.clone(),
+        root_key_file: Some(founding.data_dir.join("root.key")),
+        ..config(second.path(), other, &directory)
+    };
+    let beside = Node::start(joining).await?;
+    answers(other, &roots, Transport::Http2).await?;
+    assert_eq!(authority.with(|seen| (seen.accounts, seen.orders, seen.proofs)), (1, 1, 1));
+    for node in [beside, node] {
+        tokio::time::timeout(Duration::from_secs(30), node.stop()).await?;
+    }
     Ok(())
 }
 

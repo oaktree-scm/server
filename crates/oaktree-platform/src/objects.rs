@@ -420,20 +420,29 @@ impl PlatformService {
                 }
             }
             if bytes > 0 {
-                let total = uploaded_to(tx, repo_id)?.saturating_add(bytes);
-                let quota = require_org(tx, &repo.org_id)?.quota.most_bytes_per_repo;
-                let most = quota.unwrap_or(self.settings().bytes_per_repo);
-                if total > most {
-                    return Err(PlatformError::Conflict(format!(
-                        "{} already keeps the most it may, {most} bytes",
-                        repo.name
-                    )));
-                }
-                tx.put(STORED, repo_id, &total)?;
+                self.count_stored(tx, &repo, bytes)?;
             }
             Ok(added)
         })?;
         Ok(added)
+    }
+
+    pub fn count_stored(
+        &self,
+        tx: &mut Transaction,
+        repo: &Repo,
+        bytes: u64,
+    ) -> Result<(), PlatformError> {
+        let total = uploaded_to(tx, &repo.id)?.saturating_add(bytes);
+        let quota = require_org(tx, &repo.org_id)?.quota.most_bytes_per_repo;
+        let most = quota.unwrap_or(self.settings().bytes_per_repo);
+        if total > most {
+            return Err(PlatformError::Conflict(format!(
+                "{} already keeps the most it may, {most} bytes",
+                repo.name
+            )));
+        }
+        Ok(tx.put(STORED, &repo.id, &total)?)
     }
 
     pub fn missing_objects<A: Action>(

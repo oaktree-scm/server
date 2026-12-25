@@ -262,3 +262,31 @@ fn a_very_long_branch_is_merged_in_parts_and_never_in_half() -> TestResult {
     assert_eq!(merge(&json!("side"))?["status"], "nothing_to_do");
     Ok(())
 }
+
+#[test]
+fn a_list_of_long_texts_comes_in_parts_and_misses_nothing() -> TestResult {
+    let office = Office::open("write")?;
+    let body = "long words ".repeat(23_000);
+    for number in 0..45 {
+        let body = if number % 9 == 8 { "short" } else { &body };
+        office.ask("issue.create", json!({ "title": format!("issue {number}"), "body": body }))?;
+    }
+    let (mut seen, mut after) = (Vec::new(), Value::Null);
+    let mut pages = 0;
+    loop {
+        let page = office.ask("issue.list", json!({ "limit": 1000, "after": after }))?;
+        assert!(page.to_string().len() < 9 << 20);
+        seen.extend(names(&page["items"], "title").into_iter().map(str::to_string));
+        after = page["next"].clone();
+        pages += 1;
+        if after.is_null() {
+            break;
+        }
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!((seen.len(), pages), (45, 2));
+    let few = office.ask("issue.list", json!({ "limit": 45 }))?;
+    assert!(few["next"].is_string(), "the end was announced too early");
+    Ok(())
+}

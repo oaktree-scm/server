@@ -489,8 +489,14 @@ impl Run for UpdateRepo {
             }
             repo.visibility = visibility;
         }
-        repo.archived = self.archived.unwrap_or(repo.archived);
+        let was_archived = repo.archived;
+        repo.archived = self.archived.unwrap_or(was_archived);
         save_repo(cx.tx, &repo)?;
+        match (was_archived, repo.archived) {
+            (false, true) => cx.service.scheduler(cx.tx).set_aside(&repo)?,
+            (true, false) => cx.service.scheduler(cx.tx).take_up(&repo, cx.now_ns)?,
+            _ => {}
+        }
         cx.emit("repo.updated", json!({ "repo": repo.name }))?;
         Ok(repo)
     }
@@ -620,8 +626,10 @@ impl Run for TransferRepo {
         claim_repo_name(cx.tx, &to.target().id, &repo.name, &repo.id)?;
         forward_repo_name(cx.tx, &repo.org_id, &repo.name, &repo.id)?;
         cx.tx.delete(ORG_REPOS, &format!("{}/{}", repo.org_id, repo.id))?;
+        cx.service.scheduler(cx.tx).set_aside(&repo)?;
         repo.org_id.clone_from(&to.target().id);
         save_repo(cx.tx, &repo)?;
+        cx.service.scheduler(cx.tx).take_up(&repo, cx.now_ns)?;
         cx.emit("repo.transferred", json!({ "to": to.target().slug }))?;
         Ok(repo)
     }
@@ -643,6 +651,7 @@ impl Run for DeleteRepo {
         }
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
+        cx.service.scheduler(cx.tx).set_aside(&repo)?;
         repo.deleted_at_ns = Some(cx.now_ns);
         release_repo_name(cx.tx, &repo.org_id, &repo.name)?;
         save_repo(cx.tx, &repo)?;
@@ -683,6 +692,9 @@ impl Run for RestoreRepo {
         }
         repo.deleted_at_ns = None;
         save_repo(cx.tx, &repo)?;
+        if !repo.archived {
+            cx.service.scheduler(cx.tx).take_up(&repo, cx.now_ns)?;
+        }
         cx.emit("repo.restored", json!({ "repo": repo.name }))?;
         Ok(repo)
     }

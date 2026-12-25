@@ -18,7 +18,9 @@ use oaktree_auth::{
     Subject, Ttl, WorkloadIdentity, issue_workload_jwt, random_id,
 };
 use oaktree_core::RepoPath;
-use oaktree_crypto::{HybridKemPublicKey, HybridPublicKey, HybridSignature, ObjectId};
+use oaktree_crypto::{
+    HashDomain, HybridKemPublicKey, HybridPublicKey, HybridSignature, ObjectId, hash_domain,
+};
 use oaktree_storage::Transaction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,7 @@ const LARGEST_LOG_PART: usize = 512 * 1024;
 const MOST_LOG_PARTS: u32 = 20_000;
 const LONGEST_REASON: usize = 4096;
 pub const MOST_OUTPUTS: usize = 10_000;
+const LARGEST_REPORT: usize = 4 << 20;
 pub const RUNNER_SIGN_IN: &[u8] = b"oaktree.runner.sign-in.v1";
 pub const JOB_RECEIPT: &[u8] = b"oaktree.job.receipt.v1";
 
@@ -99,7 +102,28 @@ pub struct JobReceipt<'a> {
 
 impl JobReceipt<'_> {
     pub fn signing_bytes(&self) -> Result<Vec<u8>, PlatformError> {
-        Ok(serde_json::to_vec(self)?)
+        let (report, observed) = self.report.without_observed()?;
+        let short = JobReceipt {
+            report: &report,
+            ..*self
+        };
+        Ok(serde_json::to_vec(&(short, observed))?)
+    }
+}
+
+impl JobReport {
+    pub fn without_observed(&self) -> Result<(Self, Option<ObjectId>), PlatformError> {
+        let digest = |observed: &Observed| -> Result<ObjectId, PlatformError> {
+            Ok(hash_domain(HashDomain::ActionCache, &serde_json::to_vec(observed)?))
+        };
+        let short = Self {
+            exit_code: self.exit_code,
+            failure: self.failure.clone(),
+            outputs: self.outputs.clone(),
+            observed: None,
+            ..*self
+        };
+        Ok((short, self.observed.as_ref().map(digest).transpose()?))
     }
 }
 
@@ -845,14 +869,22 @@ impl Run for FinishJob {
                 )));
             }
         }
+        let (report, observed) = self.report.without_observed()?;
+        if serde_json::to_vec(&report)?.len() > LARGEST_REPORT {
+            return Err(PlatformError::Validation(format!(
+                "a report can take at most {LARGEST_REPORT} bytes besides the files it read"
+            )));
+        }
         let result = JobResult {
-            report: self.report.clone(),
+            report,
+            observed,
             runner: runner.id,
             lease: self.place.lease.clone(),
             signature: self.signature.clone(),
             finished_at_ns: cx.now_ns,
         };
-        cx.service.scheduler(cx.tx).finish(&repo, &mut job, result, cx.now_ns)?;
+        let observed = self.report.observed.as_ref();
+        cx.service.scheduler(cx.tx).finish(&repo, &mut job, result, observed, cx.now_ns)?;
         Ok(load_job(cx.tx, &repo.id, job.run, &job.name)?.state)
     }
 }

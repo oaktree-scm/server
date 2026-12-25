@@ -12,7 +12,7 @@ use http::request::Parts;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use oaktree_auth::Caller;
 use oaktree_platform::ErrorKind;
-use oaktree_platform::images::{DEFAULT_IMAGE, ImageName, LARGEST_MANIFEST};
+use oaktree_platform::images::{DEFAULT_IMAGE, INDEX, ImageName, LARGEST_MANIFEST};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -447,21 +447,37 @@ async fn put_manifest(
 async fn referrers(visit: Visit, subject: String) -> Result<Response, Refusal> {
     let (caller, name) = visit.caller();
     let kind = visit.query.get("artifactType").cloned();
-    let filtered = kind.is_some();
-    let index = visit
+    let after = visit.query.get("last").map(|digest| format!("sha256:{digest}"));
+    let (about, wanted) = (subject.clone(), kind.clone());
+    let page = visit
         .app
         .work(move |service| {
-            service.image_referrers(&caller, name.as_ref(), &subject, kind.as_deref(), now_ns())
+            let (kind, after) = (wanted.as_deref(), after.as_deref());
+            service.image_referrers(&caller, name.as_ref(), &about, kind, after, now_ns())
         })
         .await?;
-    let media_type = "application/vnd.oci.image.index.v1+json";
-    let mut response =
-        ([(header::CONTENT_TYPE, media_type)], index.to_string()).into_response();
-    if filtered {
+    let index = json!({ "schemaVersion": 2, "mediaType": INDEX, "manifests": page.items });
+    let mut response = ([(header::CONTENT_TYPE, INDEX)], index.to_string()).into_response();
+    if kind.is_some() {
         let applied = HeaderValue::from_static("artifactType");
         response.headers_mut().insert("oci-filters-applied", applied);
     }
+    if let Some(last) = page.next {
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query.append_pair("last", &last);
+        if let Some(kind) = &kind {
+            query.append_pair("artifactType", kind);
+        }
+        let next = visit.address(&format!("referrers/{subject}?{}", query.finish()));
+        add_next(&mut response, &next);
+    }
     Ok(response)
+}
+
+fn add_next(response: &mut Response, address: &str) {
+    if let Ok(value) = HeaderValue::from_str(&format!("<{address}>; rel=\"next\"")) {
+        response.headers_mut().insert(header::LINK, value);
+    }
 }
 
 async fn tags(visit: Visit) -> Result<Response, Refusal> {
@@ -492,10 +508,7 @@ async fn tags(visit: Visit) -> Result<Response, Refusal> {
     let last = tags.last().cloned().unwrap_or_default();
     let mut response = Json(json!({ "name": shown, "tags": tags })).into_response();
     if more {
-        let next = visit.address(&format!("tags/list?n={limit}&last={last}"));
-        if let Ok(value) = HeaderValue::from_str(&format!("<{next}>; rel=\"next\"")) {
-            response.headers_mut().insert(header::LINK, value);
-        }
+        add_next(&mut response, &visit.address(&format!("tags/list?n={limit}&last={last}")));
     }
     Ok(response)
 }

@@ -238,7 +238,8 @@ impl Keeper {
     fn take_turn(&self, now_ns: i64) -> Result<Option<u32>, ServerError> {
         let (taken, _) = self.catalog.transact(|tx| -> Result<_, StorageError> {
             let turn: Turn = tx.get(SPACE, TURN)?.unwrap_or_default();
-            if turn.not_before_ns > now_ns {
+            let is_believable = turn.not_before_ns <= now_ns.saturating_add(LONGEST_PAUSE_NS);
+            if turn.not_before_ns > now_ns && is_believable {
                 return Ok(None);
             }
             let failures = turn.failures.saturating_add(1);

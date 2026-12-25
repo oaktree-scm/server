@@ -1,3 +1,4 @@
+use http::Method;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::{Mutex, MutexGuard};
@@ -13,7 +14,7 @@ struct Series {
     sum_us: u64,
 }
 
-type Key = (String, String, u16);
+type Key = (&'static str, String, u16);
 
 #[derive(Default)]
 struct ChoreRecord {
@@ -68,6 +69,12 @@ fn head(out: &mut String, name: &str, help: &str, kind: &str) {
     let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
 }
 
+pub fn method_name(method: &Method) -> &'static str {
+    const KNOWN: [&str; 9] =
+        ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"];
+    KNOWN.into_iter().find(|known| *known == method.as_str()).unwrap_or("other")
+}
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -86,8 +93,8 @@ pub fn render_measures(measures: &[Measure]) -> String {
 }
 
 impl Metrics {
-    pub fn record(&self, method: &str, route: &str, status: u16, took: Duration) {
-        let key = (method.to_string(), route.to_string(), status);
+    pub fn record(&self, method: &'static str, route: &str, status: u16, took: Duration) {
+        let key = (method, route.to_string(), status);
         let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
         let mut requests = held(&self.requests);
         let series = requests.entry(key).or_default();
@@ -142,5 +149,27 @@ impl Metrics {
             let _ = writeln!(out, "{name}_sum{{{labels}}} {}", series.sum_us as f64 / 1e6);
             let _ = writeln!(out, "{name}_count{{{labels}}} {}", series.count);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Metrics, method_name};
+    use http::Method;
+    use std::time::Duration;
+
+    #[test]
+    fn invented_methods_share_one_line() -> Result<(), http::method::InvalidMethod> {
+        let metrics = Metrics::default();
+        for number in 0..500 {
+            let invented = Method::from_bytes(format!("INVENTED{number}").as_bytes())?;
+            metrics.record(method_name(&invented), "none", 405, Duration::ZERO);
+        }
+        metrics.record(method_name(&Method::GET), "none", 200, Duration::ZERO);
+        let shown = metrics.render(&[]);
+        assert!(!shown.contains("INVENTED"));
+        assert!(shown.contains("method=\"other\",route=\"none\",status=\"405\"} 500"), "{shown}");
+        assert_eq!(shown.matches("oak_request_seconds_count").count(), 2);
+        Ok(())
     }
 }

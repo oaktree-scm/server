@@ -34,7 +34,7 @@ pub struct Trace {
 struct Span {
     trace: Trace,
     own: String,
-    method: String,
+    method: &'static str,
     route: String,
     status: u16,
     ended_ns: i64,
@@ -81,14 +81,14 @@ impl Traces {
         })
     }
 
-    pub fn end(&self, trace: Option<Trace>, method: &str, route: &str, status: u16) {
+    pub fn end(&self, trace: Option<Trace>, method: &'static str, route: &str, status: u16) {
         let (Some(trace), Some(out), Some(own)) = (trace, &self.out, random_hex::<8>()) else {
             return;
         };
         drop(out.try_send(Span {
             trace,
             own,
-            method: method.to_string(),
+            method,
             route: route.to_string(),
             status,
             ended_ns: now_ns(),
@@ -134,7 +134,7 @@ impl Span {
             "startTimeUnixNano": self.trace.started_ns.to_string(),
             "endTimeUnixNano": self.ended_ns.to_string(),
             "attributes": [
-                text("http.request.method", &self.method),
+                text("http.request.method", self.method),
                 text("http.route", &self.route),
                 {
                     "key": "http.response.status_code",

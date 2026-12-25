@@ -1,7 +1,7 @@
 mod support;
 
 use oaktree_crypto::{ObjectId, sha256_hex};
-use oaktree_platform::ErrorKind;
+use oaktree_platform::{ErrorKind, Settings};
 use oaktree_platform::images::ImageName;
 use oaktree_platform::provenance::{BUILD_STATEMENT, SignedStatement};
 use oaktree_platform::releases::{RELEASE_MANIFEST, Release};
@@ -183,8 +183,8 @@ fn images_are_checked_before_they_are_accepted() -> TestResult {
     });
     push("sbom", &note.to_string())?;
     let about =
-        service.image_referrers(&ana.caller, NAME, &image.digest, Some("x/sbom"), world.now())?;
-    assert_eq!(about["manifests"].as_array().map(Vec::len), Some(1));
+        service.image_referrers(&ana.caller, NAME, &image.digest, Some("x/sbom"), None, world.now())?;
+    assert_eq!(about.items.len(), 1);
 
     let used = at(json!({ "reference": image.digest }));
     let refused = world.call(&ana, "image.delete", used.clone());
@@ -220,5 +220,71 @@ fn a_layer_is_shared_with_another_image_only_by_who_may_read_it() -> TestResult 
     assert_eq!(service.image_upload_size(&ana.caller, NAME, &id, now)?, 3);
     service.cancel_image_upload(&ana.caller, NAME, &id, now)?;
     assert!(service.image_upload_size(&ana.caller, NAME, &id, now).is_err());
+    Ok(())
+}
+
+#[test]
+fn notes_about_an_image_come_in_small_pages() -> TestResult {
+    let (world, ana, eve) = start("public")?;
+    let service = &world.service;
+    let subject = format!("sha256:{}", "1".repeat(64));
+    let about = |number: usize, note: &str| {
+        json!({
+            "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+            "artifactType": "x/note", "manifests": [], "annotations": { "n": number, "note": note },
+            "subject": { "mediaType": "x", "digest": subject, "size": 1 },
+        })
+        .to_string()
+    };
+    let push = |who: &Person, tag: &str, raw: &str| {
+        service.put_image_manifest(&who.caller, NAME, tag, None, raw.as_bytes(), world.now())
+    };
+    for number in 0..60 {
+        push(&ana, &format!("n{number}"), &about(number, "short"))?;
+    }
+    let too_long = push(&ana, "long", &about(60, &"x".repeat(20_000)));
+    assert_eq!(kind_of(too_long), Some(ErrorKind::Invalid));
+    let strange = about(61, "").replace("x/note", &"x".repeat(300));
+    assert_eq!(kind_of(push(&ana, "strange", &strange)), Some(ErrorKind::Invalid));
+
+    let (mut seen, mut after) = (Vec::new(), None::<String>);
+    loop {
+        let last = after.take().map(|hex| format!("sha256:{hex}"));
+        let page =
+            service.image_referrers(&eve.caller, NAME, &subject, None, last.as_deref(), world.now())?;
+        assert!(page.items.len() <= 50);
+        seen.extend(page.items.iter().filter_map(|one| one["annotations"]["n"].as_u64()));
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, (0..60).collect::<Vec<u64>>());
+    Ok(())
+}
+
+#[test]
+fn only_what_may_be_kept_is_stored_and_all_of_it_counts() -> TestResult {
+    let world = World::with(Settings { bytes_per_repo: 10_000, ..Settings::default() })?;
+    let (ana, eve) = (world.person("ana")?, world.person("eve")?);
+    world.call(&ana, "org.create", json!({ "slug": "acme" }))?;
+    world.call(&ana, "repo.create", json!({ "org": "acme", "name": "app" }))?;
+    let service = &world.service;
+    let before = service.cas().object_count();
+    let raw = json!({
+        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [],
+    });
+    let taken = service.put_image_manifest(
+        &eve.caller, NAME, "v1", None, raw.to_string().as_bytes(), world.now(),
+    );
+    assert_eq!(kind_of(taken), Some(ErrorKind::NotFound));
+    assert_eq!(service.cas().object_count(), before, "a stranger's file was stored");
+
+    let registry = Registry { world: &world, who: &ana };
+    registry.push(&[&[1; 6_000]])?;
+    registry.push(&[&[1; 6_000]])?;
+    let over = registry.push(&[&[2; 6_000]]).map_err(|e| e.to_string());
+    assert!(over.is_err_and(|e| e.contains("already keeps the most")));
     Ok(())
 }

@@ -47,6 +47,13 @@ const fn later(
 
 pub const ALERTS: &[Alert] = &[
     urgent(
+        "OakServerGone",
+        "up{job=~\"oak.*\"} == 0 or absent(oak_ready)",
+        2,
+        "A server cannot be reached at all",
+        "cluster",
+    ),
+    urgent(
         "OakStoreNotAnswering",
         "oak_ready == 0",
         1,

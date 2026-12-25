@@ -250,6 +250,15 @@ impl Files {
         }
     }
 
+    fn sync_everything(&mut self) {
+        let names = std::mem::take(&mut self.waiting_names);
+        self.keep_names(names);
+        for node in self.nodes.values_mut() {
+            node.waiting.clear();
+            node.safe.clone_from(&node.now);
+        }
+    }
+
     fn see_only_what_is_safe(&mut self) {
         for node in self.nodes.values_mut() {
             node.now.clone_from(&node.safe);
@@ -407,6 +416,30 @@ impl Filesystem for Shared {
         });
     }
 
+    fn symlink(
+        &self,
+        _: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        to: &Path,
+        _: Owner,
+        _: &[SecurityContext<'_>],
+        reply: ReplyEntry,
+    ) {
+        let mut files = self.files();
+        let made = files.make(parent.0, name, FileType::Symlink, 0o777).and_then(|made| {
+            let node = files.node(made.ino.0)?;
+            node.now = to.as_os_str().as_encoded_bytes().to_vec();
+            node.safe.clone_from(&node.now);
+            files.describe(made.ino.0)
+        });
+        answer!(reply, made, |attr| reply.entry(&NOT_KEPT, &attr, Generation(0)));
+    }
+
+    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
+        answer!(reply, self.files().node(ino.0), |node| reply.data(&node.now));
+    }
+
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let mut files = self.files();
         let gone = files
@@ -562,6 +595,10 @@ impl Disk {
 
     pub fn path(&self) -> &Path {
         self.at.path()
+    }
+
+    pub fn sync_everything(&self) {
+        self.shared.files().sync_everything();
     }
 
     pub fn cut_power(&self) {
