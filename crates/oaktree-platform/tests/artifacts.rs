@@ -193,3 +193,32 @@ fn images_are_checked_before_they_are_accepted() -> TestResult {
     world.call(&ana, "image.delete", used)?;
     Ok(())
 }
+
+#[test]
+fn a_layer_is_shared_with_another_image_only_by_who_may_read_it() -> TestResult {
+    let (world, ana, eve) = start("private")?;
+    let (world, ana, eve) = (&world, &ana, &eve);
+    let (service, now) = (&world.service, world.now());
+    let registry = Registry { world, who: ana };
+    let layer = registry.push(&[b"layer one"])?;
+    world.call(ana, "repo.create", json!({ "org": "ana", "name": "other" }))?;
+    let other = ImageName { org: "ana", repo: "other", image: "web" };
+    assert!(!service.mount_image_blob(&ana.caller, other, NAME, &sha256_hex(b"absent"), now).unwrap_or(false));
+    assert!(service.image_blob(&ana.caller, other, &layer, now).is_err());
+    assert!(service.mount_image_blob(&ana.caller, other, NAME, &layer, now)?);
+    assert_eq!(service.image_blob(&ana.caller, other, &layer, now)?.size, 9);
+
+    world.call(eve, "repo.create", json!({ "org": "eve", "name": "own" }))?;
+    let own = ImageName { org: "eve", repo: "own", image: "web" };
+    assert!(!service.mount_image_blob(&eve.caller, own, NAME, &layer, now)?);
+    assert!(service.image_blob(&eve.caller, own, &layer, now).is_err(), "a private layer was taken");
+    assert!(service.mount_image_blob(&eve.caller, NAME, own, &layer, now).is_err());
+
+    let id = service.start_image_upload(&ana.caller, NAME, now)?;
+    service.append_image_upload(&ana.caller, NAME, &id, 0, b"abc", now)?;
+    assert!(service.cancel_image_upload(&eve.caller, NAME, &id, now).is_err());
+    assert_eq!(service.image_upload_size(&ana.caller, NAME, &id, now)?, 3);
+    service.cancel_image_upload(&ana.caller, NAME, &id, now)?;
+    assert!(service.image_upload_size(&ana.caller, NAME, &id, now).is_err());
+    Ok(())
+}

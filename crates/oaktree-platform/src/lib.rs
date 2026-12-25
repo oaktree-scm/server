@@ -121,7 +121,9 @@ fn storage_kind(error: &StorageError) -> ErrorKind {
     match error {
         StorageError::NotFound(_) => ErrorKind::NotFound,
         StorageError::IntegrityMismatch { .. } => ErrorKind::Invalid,
-        StorageError::SizeLimitExceeded { .. } => ErrorKind::TooLarge,
+        StorageError::SizeLimitExceeded { .. } | StorageError::CommitTooLarge { .. } => {
+            ErrorKind::TooLarge
+        }
         StorageError::InsufficientStorage { .. } => ErrorKind::OutOfSpace,
         StorageError::Conflict(_)
         | StorageError::CasMismatch { .. }
