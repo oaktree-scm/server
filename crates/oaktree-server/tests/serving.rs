@@ -1,8 +1,8 @@
 use http::Method;
-use oaktree_client::{Call, Client, ClientError, Identity, Options, Transport};
+use oaktree_client::{Call, Client, ClientError, HeldSession, Identity, Options, Transport};
 use oaktree_crypto::ObjectId;
 use oaktree_protocol::{FetchRequest, WantedObject};
-use oaktree_testing::{Any, Bench, Server};
+use oaktree_testing::{Any, Bench, Person, Server};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -222,6 +222,32 @@ async fn a_client_soon_proves_its_requests_quickly_and_keeps_doing_so() -> Any<(
     let after = again.session().ok_or("no session")?;
     assert!(after.issued.token_id != first.issued.token_id);
     assert!(after.proof_key.is_some_and(|key| Some(key) != first.proof_key));
+    server.node.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_signs_again_when_its_quick_key_is_refused_and_resumes_only_its_own_session() -> Any<()> {
+    let server = Server::start().await?;
+    let (ana, ben) = (server.person("ana").await?, server.person("ben").await?);
+    for person in [&ana, &ben] {
+        for _ in 0..4 {
+            person.ask("account.show", json!({})).await?;
+        }
+    }
+    let held = |person: &Person| person.client.session().ok_or("no session");
+    let (anas, bens) = (held(&ana)?, held(&ben)?);
+
+    ben.client.resume_session(Some(anas.clone()));
+    assert!(ben.client.session().is_none(), "it took over someone else's session");
+    assert_eq!(ben.ask("account.show", json!({})).await?["actor"], json!("ben"));
+
+    let fixed = Identity::Token { token: anas.issued.token.clone(), key: Some(Arc::clone(&ana.key)) };
+    let agent = Client::new(&server.url, &server.roots, Transport::Http2, fixed)?;
+    agent.resume_session(Some(HeldSession { proof_key: bens.proof_key, ..anas }));
+    for _ in 0..6 {
+        assert_eq!(agent.ask::<Value>("account.show", json!({})).await?["actor"], json!("ana"));
+    }
     server.node.stop().await;
     Ok(())
 }

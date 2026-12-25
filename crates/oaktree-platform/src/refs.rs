@@ -244,6 +244,12 @@ impl Run for SetRef {
                 self.name
             )));
         }
+        if let Some(target) = &target
+            && !is_tag
+            && !self.may_force(cx)
+        {
+            cx.service.require_signed_line(cx.tx, &repo, target, held)?;
+        }
         let actor = cx.actor().to_string();
         cx.tx.move_ref(RefCasRequest {
             repo_ns: &id,

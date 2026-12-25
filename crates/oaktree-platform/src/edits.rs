@@ -6,7 +6,7 @@ use crate::repos::{Repo, branch_ref, require_repo};
 use crate::{PlatformError, PlatformService, operation};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use oaktree_auth::{Permissions, RepoRef};
+use oaktree_auth::{Permissions, RepoRef, require_signature};
 use oaktree_core::{Changeset, FileMode, FileMutation, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::TreeStager;
@@ -167,6 +167,9 @@ where
     O: Operation<Scope = RepoRef>,
 {
     cx.permit.check_writable(&touched_paths(cx.service.engine(), &stack)?)?;
+    for changeset in &stack {
+        require_signature(changeset, repo.policy.signed_changes)?;
+    }
     let changes: Vec<ObjectId> = stack.iter().map(Changeset::changeset_id).collect();
     if cx.dry_run {
         return Ok(EditReport::Created {

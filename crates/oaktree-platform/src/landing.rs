@@ -17,7 +17,7 @@ use crate::reviews::{
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{
     AuthError, Caller, Identity, Land, Permissions, Permit, RepoName, RepoRef, Subject,
-    SecretSearch, audit_permit, load_account,
+    SecretSearch, audit_permit, load_account, require_signature,
 };
 use oaktree_core::{Changeset, RepoPath};
 use oaktree_derive::DerivationEngine;
@@ -320,6 +320,9 @@ impl PlatformService {
                 Some(base)
                     if !repo.is_protected(&landing.target_ref) && is_vouched(tx, &repo.id, &base)? =>
                 {
+                    if tip.is_none() {
+                        self.require_signed_line(tx, &repo, &base, None)?;
+                    }
                     Some(base)
                 }
                 _ => None,
@@ -332,6 +335,24 @@ impl PlatformService {
                 starts_at,
             })))
         })
+    }
+
+    pub fn require_signed_line(
+        &self,
+        tx: &mut Transaction,
+        repo: &Repo,
+        head: &ObjectId,
+        held: Option<ObjectId>,
+    ) -> Result<(), PlatformError> {
+        if !repo.policy.signed_changes {
+            return Ok(());
+        }
+        let usual = tx.ref_target(&repo.id, &branch_ref(&repo.default_branch)?)?;
+        let known: Vec<ObjectId> = usual.into_iter().chain(held).collect();
+        for id in self.engine().ahead_of(head, &known)? {
+            require_signature(&self.cas().get_changeset(&id)?, true)?;
+        }
+        Ok(())
     }
 
     pub fn land(
@@ -432,6 +453,9 @@ impl PlatformService {
                 let repo = require_repo(tx, &permit.target().id)?;
                 if already_landed(&engine, tx, &repo.id, &landing, landed.parent)?.is_some() {
                     return Err(blocked("this was landed already"));
+                }
+                for changeset in &landing.stack {
+                    require_signature(changeset, repo.policy.signed_changes)?;
                 }
                 Rules {
                     permit: &permit,

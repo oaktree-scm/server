@@ -474,6 +474,54 @@ fn what_answers_with_a_secret_cannot_be_tried_out() -> TestResult {
 }
 
 #[test]
+fn unsigned_changes_stay_off_every_branch_once_signatures_are_demanded() -> TestResult {
+    let (world, ana, _) = shared()?;
+    let ask = |name: &str, input: Value| world.call(&ana, name, at(input));
+    let demand = |wanted: bool| {
+        ask("repo.set_policy", json!({ "policy": { "signed_changes": wanted } }))
+    };
+    let refused = |name: &str, input: Value| -> TestResult {
+        assert_eq!(kind_of(ask(name, input)), Some(ErrorKind::Forbidden), "{name}");
+        Ok(())
+    };
+    let fork = |name: &str| {
+        let input = json!({ "org": "ana", "from_org": "ana", "from_repo": "app", "name": name });
+        world.call(&ana, "repo.fork", input)
+    };
+    let base = world.change(&ana, "ana", "app", None, &[("a", Some("1\n"))])?;
+    ask("change.land", json!({ "branch": "main", "changes": [base] }))?;
+    let made = world.change(&ana, "ana", "app", [base], &[("b", Some("2\n"))])?;
+    let mut made = world.service.cas().get_changeset(&made)?;
+    made.signature = None;
+    let unsigned = made.changeset_id();
+    world.upload(&ana, "ana", "app", vec![(ObjectKind::Changeset, made.encode_canonical())])?;
+    let ahead = world.change(&ana, "ana", "app", [base], &[("c", Some("3\n"))])?;
+
+    demand(false)?;
+    ask("review.create", json!({ "title": "B", "branch": "main", "changes": [unsigned] }))?;
+    ask("ref.set", json!({ "name": "heads/loose", "target": unsigned }))?;
+    let loose = fork("copy")?;
+    assert_eq!(loose["policy"]["signed_changes"], json!(false));
+    demand(true)?;
+    let strict = fork("strict")?;
+    assert_eq!(strict["policy"]["signed_changes"], json!(true));
+
+    ask("change.land", json!({ "branch": "main", "changes": [ahead] }))?;
+    for land in [true, false] {
+        refused("change.merge", json!({ "from": unsigned, "into": "main", "land": land }))?;
+    }
+    refused("ref.set", json!({ "name": "heads/other", "target": unsigned }))?;
+    let after = world.change(&ana, "ana", "app", [unsigned], &[("d", Some("4\n"))])?;
+    refused("change.land", json!({ "branch": "side", "changes": [after] }))?;
+    ask("ref.set", json!({ "name": "heads/other", "target": ahead }))?;
+
+    demand(false)?;
+    let merged = ask("change.merge", json!({ "from": unsigned, "into": "main", "land": true }))?;
+    assert_eq!(merged["status"], json!("created"));
+    Ok(())
+}
+
+#[test]
 fn only_changes_signed_by_their_author_land() -> TestResult {
     let (world, ana, ben) = shared()?;
     let other = HybridKeypair::generate()?;

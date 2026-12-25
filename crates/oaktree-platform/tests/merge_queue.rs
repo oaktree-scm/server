@@ -3,6 +3,7 @@ mod support;
 use oaktree_crypto::ObjectId;
 use oaktree_derive::TreeStager;
 use oaktree_platform::{ErrorKind, PlatformError};
+use oaktree_storage::ObjectKind;
 use serde_json::{Value, json};
 use support::runner::{TestRunner, runner};
 use support::{Any, Person, TestResult, World, kind_of};
@@ -452,5 +453,45 @@ fn a_queue_goes_on_after_its_repository_was_put_away() -> TestResult {
     for number in numbers {
         assert_eq!(setup.state(number)?, ("landed".to_string(), String::new()));
     }
+    Ok(())
+}
+
+#[test]
+fn what_the_queue_lands_is_signed_even_when_that_is_demanded_halfway() -> TestResult {
+    let setup = setup(json!({ "merge_queue": true, "signed_changes": false }))?;
+    let signed = [
+        setup.review(&setup.bob, &[("a", Some("1\n"))])?,
+        setup.review(&setup.bob, &[("b", Some("2\n"))])?,
+    ];
+    let made = setup.world.change(&setup.bob, "acme", "core", Some(setup.base), &[("c", Some("3\n"))])?;
+    let mut made = setup.world.service.cas().get_changeset(&made)?;
+    made.signature = None;
+    let frame = (ObjectKind::Changeset, made.encode_canonical());
+    setup.world.upload(&setup.bob, "acme", "core", vec![frame])?;
+    let review = json!({ "title": "t", "branch": "main", "changes": [made.changeset_id()] });
+    let review = setup.world.call(&setup.bob, "review.create", at(review))?;
+    let unsigned = review["number"].as_u64().ok_or("no number")?;
+    for number in signed.into_iter().chain([unsigned]) {
+        setup.queue(&setup.bob, number)?;
+    }
+    setup.world.service.work_on_branches(setup.world.now())?;
+    let demand = json!({ "policy": { "signed_changes": true } });
+    setup.world.call(&setup.alice, "repo.set_policy", at(demand))?;
+    setup.settle(|_| false)?;
+    for number in signed {
+        assert_eq!(setup.state(number)?.0, "landed");
+    }
+    let (state, reason) = setup.state(unsigned)?;
+    assert_eq!(state, "open");
+    assert!(reason.contains("only accepts signed changes"), "{reason}");
+    let mut at = Some(setup.tip()?.0);
+    let mut count = 0;
+    while let Some(id) = at {
+        let change = setup.world.service.cas().get_changeset(&id)?;
+        assert!(change.signature.is_some(), "{} is unsigned", change.message);
+        count += 1;
+        at = change.parents.first().copied();
+    }
+    assert_eq!(count, 3);
     Ok(())
 }

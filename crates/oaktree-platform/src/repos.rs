@@ -132,7 +132,7 @@ impl RepoPolicy {
         LandingPolicy {
             allow_additive_block_automerge: self.automerge_additions,
             fenced_prefixes: self.fenced_paths.clone(),
-            require_pq_signature: self.signed_changes,
+            sign_every_copy: self.signed_changes,
             ..LandingPolicy::default()
         }
     }
@@ -298,6 +298,7 @@ struct Founding<'a> {
     visibility: Visibility,
     default_branch: String,
     fork: Option<ForkPoint>,
+    signed_changes: bool,
     creator: &'a str,
     now_ns: i64,
 }
@@ -319,7 +320,10 @@ fn found_repo(tx: &mut Transaction, new: Founding<'_>) -> Result<Repo, PlatformE
         fork: new.fork,
         collaborators: BTreeMap::new(),
         path_rules: Vec::new(),
-        policy: RepoPolicy::default(),
+        policy: RepoPolicy {
+            signed_changes: new.signed_changes,
+            ..RepoPolicy::default()
+        },
     };
     claim_repo_name(tx, new.org_id, new.name, &repo.id)?;
     save_repo(tx, &repo)?;
@@ -358,6 +362,7 @@ impl Run for CreateRepo {
                 visibility: self.visibility,
                 default_branch: self.default_branch.clone(),
                 fork: None,
+                signed_changes: true,
                 creator: &creator,
                 now_ns: cx.now_ns,
             },
@@ -751,6 +756,7 @@ impl Run for ForkRepo {
                 visibility,
                 default_branch: source.default_branch.clone(),
                 fork: Some(fork),
+                signed_changes: source.policy.signed_changes,
                 creator: &creator,
                 now_ns: cx.now_ns,
             },
