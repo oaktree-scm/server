@@ -22,6 +22,7 @@ const WRITE: usize = 3;
 const MAINTAIN: usize = 4;
 const OWN: usize = 5;
 const CHECKS: usize = 10;
+const UNUSED_FOR: Duration = Duration::from_secs(3);
 const BACKUP_LAST: &str = "restored from the cluster";
 
 type Files = BTreeMap<String, String>;
@@ -596,9 +597,12 @@ impl Trial {
         let which = self.dice.below(self.servers.len());
         match kind {
             0 => {
-                let service = Arc::clone(&self.servers[which].node.app.service);
-                let work = move || service.remove_unused_objects(Duration::ZERO).map(drop);
-                tokio::task::spawn_blocking(work).await??;
+                for wait in [UNUSED_FOR, Duration::ZERO] {
+                    let service = Arc::clone(&self.servers[which].node.app.service);
+                    let work = move || service.remove_unused_objects(UNUSED_FOR).map(drop);
+                    tokio::task::spawn_blocking(work).await??;
+                    tokio::time::sleep(wait).await;
+                }
             }
             1 => {
                 let service = Arc::clone(&self.servers[which].node.app.service);
