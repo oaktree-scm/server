@@ -1,8 +1,10 @@
 mod support;
 
+use oaktree_core::Changeset;
 use oaktree_crypto::{HybridKeypair, ObjectId};
 use oaktree_platform::ErrorKind;
 use oaktree_platform::operation::Options;
+use oaktree_storage::ObjectKind;
 use serde_json::{Value, json};
 use support::{Any, Person, TestResult, World, kind_of};
 
@@ -468,5 +470,46 @@ fn what_answers_with_a_secret_cannot_be_tried_out() -> TestResult {
     };
     let tried = world.call_with(&ana.caller, "token.create", json!({}), &options);
     assert!(tried.is_err_and(|error| error.to_string().contains("can't be tried out")));
+    Ok(())
+}
+
+#[test]
+fn only_changes_signed_by_their_author_land() -> TestResult {
+    let (world, ana, ben) = shared()?;
+    let other = HybridKeypair::generate()?;
+    let honest = world.change(&ana, "ana", "app", None, &[("a", Some("1\n"))])?;
+    let honest = world.service.cas().get_changeset(&honest)?;
+    let changed = |change: &dyn Fn(&mut Changeset)| -> Any<ObjectId> {
+        let mut made = honest.clone();
+        change(&mut made);
+        world.upload(&ana, "ana", "app", vec![(ObjectKind::Changeset, made.encode_canonical())])?;
+        Ok(made.changeset_id())
+    };
+    let unsigned = changed(&|made| made.signature = None)?;
+    let cases = [
+        ("altered after signing", changed(&|made| made.message.push('!'))?),
+        ("signed with an unknown key", changed(&|made| made.sign(&other))?),
+        ("signed by someone else", changed(&|made| made.sign(&ben.key))?),
+        ("in someone else's name", changed(&|made| {
+            made.author = "ben".to_string();
+            made.sign(&ana.key);
+        })?),
+    ];
+    let land = |change: ObjectId, dry_run: bool| {
+        let input = at(json!({ "branch": "main", "changes": [change] }));
+        let options = Options { dry_run, ..Options::default() };
+        world.call_with(&ana.caller, "change.land", input, &options)
+    };
+    for signed_changes in [true, false] {
+        let policy = json!({ "policy": { "signed_changes": signed_changes } });
+        world.call(&ana, "repo.set_policy", at(policy))?;
+        for (what, change) in cases {
+            for dry_run in [true, false] {
+                let kind = kind_of(land(change, dry_run));
+                assert_eq!(kind, Some(ErrorKind::Forbidden), "{what}, demanded {signed_changes}");
+            }
+        }
+        assert_eq!(land(unsigned, false).is_ok(), !signed_changes);
+    }
     Ok(())
 }

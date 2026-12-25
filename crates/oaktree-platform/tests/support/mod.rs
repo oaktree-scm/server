@@ -9,7 +9,7 @@ use oaktree_platform::accounts::{SignIn, open_account};
 use oaktree_platform::egress::{Egress, NoEgress};
 use oaktree_platform::operation::{Options, Requester};
 use oaktree_platform::{ErrorKind, PlatformError, PlatformService, Settings, registry};
-use counted::{Counted, Reads};
+use counted::{Counted, Reads, Writes};
 use oaktree_storage::{
     MetaStore, MvccCatalog, ObjectKind, RawCasWireFrame, RedbStore, SegmentCas, SegmentCasConfig,
 };
@@ -36,6 +36,7 @@ pub struct World {
     pub service: Arc<PlatformService>,
     clock: AtomicI64,
     pub reads: Reads,
+    pub writes: Writes,
     root: Arc<RootKey>,
     _sharded: Option<Sharded>,
     _dir: tempfile::TempDir,
@@ -86,10 +87,11 @@ impl World {
             Some((_, cluster)) => Arc::new(ClusterStore(Arc::clone(cluster))),
             None => Arc::new(RedbStore::open(dir.path().join("catalog.redb"))?),
         };
-        let reads = Reads::default();
+        let (reads, writes) = (Reads::default(), Writes::default());
         let counted = Counted {
             store,
             reads: reads.clone(),
+            writes: writes.clone(),
         };
         let catalog = Arc::new(MvccCatalog::with_store(Arc::new(counted)));
         let engine = Arc::new(DerivationEngine::new(cas, catalog));
@@ -99,6 +101,7 @@ impl World {
             service: Arc::new(service.with_egress(egress)),
             clock: AtomicI64::new(FIRST_MOMENT),
             reads,
+            writes,
             root,
             _sharded: sharded,
             _dir: dir,

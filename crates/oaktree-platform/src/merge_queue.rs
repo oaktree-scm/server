@@ -433,7 +433,7 @@ impl PlatformService {
             match self.examine_queued(repo, *number, via, now_ns) {
                 Ok((_, order, Examination::Fine(examined))) => {
                     reviews.push(*number);
-                    stacks.push(examined.candidates);
+                    stacks.push(examined.stack);
                     last_by = order.actor().to_string();
                 }
                 Ok((_, _, Examination::AlreadyLanded(_))) => {

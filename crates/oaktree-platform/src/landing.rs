@@ -24,7 +24,7 @@ use oaktree_derive::DerivationEngine;
 use oaktree_crypto::{ObjectId};
 use oaktree_derive::TreeStager;
 use oaktree_merge::{
-    Attachment, LandCandidate, LandOutcome, LandReceipt, LandRequest, LandedChangeset, MergeError,
+    Attachment, LandOutcome, LandReceipt, LandRequest, LandedChangeset, MergeError,
     PathConflict, base_of, touched_paths,
 };
 use oaktree_storage::Transaction;
@@ -182,7 +182,7 @@ pub struct Examined {
     pub permit: Permit<Land, RepoRef>,
     pub repo: Repo,
     pub touched: Touched,
-    pub candidates: Vec<LandCandidate>,
+    pub stack: Vec<Changeset>,
     pub starts_at: Option<ObjectId>,
 }
 
@@ -314,7 +314,7 @@ impl PlatformService {
             gate.check_secrets()?;
             let touched = gate.touched()?;
             gate.check_rules(tx, &touched)?;
-            let candidates = gate.verify_authors(tx)?;
+            gate.verify_authors(tx)?;
             let ids: Vec<ObjectId> = landing.stack.iter().map(Changeset::changeset_id).collect();
             let starts_at = match base_of(self.engine(), &ids)? {
                 Some(base)
@@ -328,7 +328,7 @@ impl PlatformService {
                 permit,
                 repo,
                 touched,
-                candidates,
+                stack: landing.stack.clone(),
                 starts_at,
             })))
         })
@@ -344,7 +344,7 @@ impl PlatformService {
             permit,
             repo,
             touched,
-            candidates,
+            stack,
             starts_at,
         } = match self.examine(caller, landing, now_ns)? {
             Examination::Fine(examined) => *examined,
@@ -356,7 +356,7 @@ impl PlatformService {
             repo_ns: repo.id.clone(),
             target_ref: landing.target_ref.clone(),
             starts_at,
-            stack: candidates,
+            stack,
             principal: permit.actor().to_string(),
             landed_at_ns: now_ns,
             dry_run: landing.dry_run,
@@ -601,33 +601,22 @@ impl Gate<'_> {
         .check(tx, touched)
     }
 
-    fn verify_authors(&self, tx: &mut Transaction) -> Result<Vec<LandCandidate>, PlatformError> {
-        let mut candidates = Vec::with_capacity(self.landing.stack.len());
+    fn verify_authors(&self, tx: &mut Transaction) -> Result<(), PlatformError> {
         for changeset in &self.landing.stack {
             let is_acceptable =
                 changeset.signature.is_some() || !self.repo.policy.signed_changes;
             if is_acceptable && is_vouched(tx, &self.repo.id, &changeset.changeset_id())? {
-                candidates.push(LandCandidate {
-                    changeset: changeset.clone(),
-                    author_public_key: None,
-                    is_vouched: true,
-                });
                 continue;
             }
-            let author_public_key = self.service.auth().verify_authorship(
+            self.service.auth().verify_authorship(
                 tx,
                 &self.landing.submitted_by,
                 changeset,
                 self.repo.policy.signed_changes,
                 self.now_ns,
             )?;
-            candidates.push(LandCandidate {
-                changeset: changeset.clone(),
-                author_public_key,
-                is_vouched: false,
-            });
         }
-        Ok(candidates)
+        Ok(())
     }
 
     fn check_secrets(&self) -> Result<(), PlatformError> {

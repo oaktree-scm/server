@@ -10,6 +10,33 @@ pub type ByKind = BTreeMap<String, usize>;
 #[derive(Clone, Default)]
 pub struct Reads(Arc<Mutex<ByKind>>);
 
+#[derive(Debug, Clone, Default)]
+pub struct Kept {
+    pub commits: usize,
+    pub bytes: usize,
+    pub records: ByKind,
+}
+
+#[derive(Clone, Default)]
+pub struct Writes(Arc<Mutex<Kept>>);
+
+impl Writes {
+    fn add(&self, commit: &Commit) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.commits += 1;
+        kept.bytes += commit.size();
+        let records = commit.writes.keys().chain(commit.appends.iter().map(|append| &append.stream));
+        for key in records {
+            let kind = key.split('\0').next().unwrap_or_default().to_string();
+            *kept.records.entry(kind).or_default() += 1;
+        }
+    }
+
+    pub fn take(&self) -> Kept {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 impl Reads {
     fn add(&self, key: &str, count: usize) {
         let kind = key.split('\0').next().unwrap_or_default().to_string();
@@ -24,6 +51,7 @@ impl Reads {
 pub struct Counted {
     pub store: Arc<dyn MetaStore>,
     pub reads: Reads,
+    pub writes: Writes,
 }
 
 struct CountedSnapshot {
@@ -95,6 +123,7 @@ impl MetaStore for Counted {
     }
 
     fn commit(&self, commit: Commit) -> Result<Committed, StorageError> {
+        self.writes.add(&commit);
         self.store.commit(commit)
     }
 
@@ -115,7 +144,12 @@ impl MetaStore for Counted {
         &self,
         facts: BTreeMap<String, Option<Vec<u8>>>,
     ) -> Result<(), StorageError> {
-        self.store.commit_facts(facts)
+        let commit = Commit {
+            writes: facts,
+            ..Commit::default()
+        };
+        self.writes.add(&commit);
+        self.store.commit_facts(commit.writes)
     }
 
     fn revisions(&self) -> watch::Receiver<u64> {

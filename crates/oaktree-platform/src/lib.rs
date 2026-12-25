@@ -179,7 +179,7 @@ impl PlatformError {
                 MergeError::Storage(inner) => storage_kind(inner),
                 MergeError::Derive(inner) => derive_kind(inner),
                 MergeError::Core(_) | MergeError::InvalidStack(_) => ErrorKind::Invalid,
-                MergeError::Crypto(_) | MergeError::SignatureRequired | MergeError::Refused(_) => {
+                MergeError::Crypto(_) | MergeError::Refused(_) => {
                     ErrorKind::Forbidden
                 }
                 MergeError::Coordination(_) => ErrorKind::Unavailable,
