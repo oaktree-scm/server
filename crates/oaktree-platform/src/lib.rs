@@ -112,10 +112,6 @@ impl PlatformError {
         }
     }
 
-    pub fn is_credential_failure(&self) -> bool {
-        matches!(self.kind(), ErrorKind::Unauthenticated | ErrorKind::Forbidden)
-    }
-
     pub fn retry_after_ms(&self) -> Option<u64> {
         match self {
             Self::Auth(AuthError::RateLimited { retry_after_ms }) => Some(*retry_after_ms),

@@ -31,6 +31,7 @@ oaktree-cluster = { path = "../oaktree-cluster" }
 oaktree-client = { path = "../oaktree-client" }
 oaktree-core = { path = "../oaktree-core" }
 oaktree-crypto = { path = "../oaktree-crypto" }
+oaktree-dial = { path = "../oaktree-dial" }
 oaktree-derive = { path = "../oaktree-derive" }
 oaktree-platform = { path = "../oaktree-platform" }
 oaktree-protocol = { path = "../oaktree-protocol" }
