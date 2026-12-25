@@ -234,3 +234,31 @@ fn hosted_runners_share_their_time_between_organizations() -> TestResult {
     assert_eq!(given, left, "a runner of acme takes what acme has left, and nothing else");
     Ok(())
 }
+
+#[test]
+fn a_very_long_branch_is_merged_in_parts_and_never_in_half() -> TestResult {
+    let office = Office::open("write")?;
+    office.ask("ref.set", json!({ "name": "heads/side", "target": office.base }))?;
+    let count = oaktree_merge::MAX_STACK_CHANGESETS + 5;
+    let ids = office.world.chain(&office.ana, ["acme", "app", "long.txt"], office.base, count)?;
+    let land = |changes: &[oaktree_crypto::ObjectId]| {
+        office.ask("change.land", json!({ "branch": "side", "changes": changes }))
+    };
+    assert_eq!(kind_of(land(&ids)), Some(ErrorKind::Invalid));
+    for part in ids.chunks(3_000) {
+        land(part)?;
+    }
+    let merge = |from: &Value| {
+        office.ask("change.merge", json!({ "from": from, "into": "main", "land": true }))
+    };
+    let refused = merge(&json!("side"));
+    assert_eq!(kind_of(refused), Some(ErrorKind::Invalid));
+    assert_eq!(paths(&office, "main")?, ["a.txt"], "part of it was merged");
+    assert_eq!(merge(&json!(ids[49]))?["status"], "created");
+    assert_eq!(office.read("main", "long.txt")?, json!("49\n"));
+    assert_eq!(merge(&json!("side"))?["status"], "created");
+    let end = format!("{}\n", ids.len() - 1);
+    assert_eq!(office.read("main", "long.txt")?, json!(end));
+    assert_eq!(merge(&json!("side"))?["status"], "nothing_to_do");
+    Ok(())
+}

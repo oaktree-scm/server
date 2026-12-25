@@ -434,3 +434,22 @@ fn a_key_that_ends_cannot_add_one_that_lasts() -> TestResult {
     assert_eq!(add(&ana, None)?.1, i64::MAX);
     Ok(())
 }
+
+#[test]
+fn a_provider_that_claims_to_be_another_is_not_believed() -> TestResult {
+    let (world, _, ana) = world()?;
+    let connect = |issuer: &str| {
+        let connection = json!({
+            "org": "acme", "issuer": issuer, "client_id": "oak", "client_secret": "hunter2-hunter2",
+            "role": "write", "session_seconds": 3600, "domains": ["example.com"],
+        });
+        world.call(&ana, "sso.set", connection)
+    };
+    let refused = connect("https://login.example.net");
+    assert_eq!(kind_of(refused), None, "it is asked only when someone signs in");
+    let refused = begin(&world).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("says it is really"), "{refused}");
+    connect(&format!("{ISSUER}/"))?;
+    begin(&world)?;
+    Ok(())
+}

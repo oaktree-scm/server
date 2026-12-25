@@ -26,6 +26,8 @@ pub mod runner;
 pub type Any<T> = Result<T, Box<dyn std::error::Error>>;
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+type Signed = (ObjectId, Vec<(ObjectKind, Vec<u8>)>);
+
 pub struct World {
     pub service: Arc<PlatformService>,
     clock: AtomicI64,
@@ -272,6 +274,45 @@ impl World {
         message: &str,
     ) -> Result<ObjectId, PlatformError> {
         let parents: SmallVec<_> = parents.into_iter().collect();
+        let depth = self.service.engine().depth_above(&parents)?;
+        let (id, objects) = self.signed(who, self.now(), parents, depth, files, message)?;
+        self.upload(who, org, repo, objects)?;
+        Ok(id)
+    }
+
+    pub fn chain(
+        &self,
+        who: &Person,
+        [org, repo, path]: [&str; 3],
+        parent: ObjectId,
+        count: usize,
+    ) -> Result<Vec<ObjectId>, PlatformError> {
+        let mut last = parent;
+        let depth = self.service.engine().depth_above(&[parent])?;
+        let now = self.now();
+        let (mut ids, mut all) = (Vec::new(), Vec::new());
+        for index in 0..count {
+            let text = format!("{index}\n");
+            let above = depth + index as u64;
+            let parents = [last].into_iter().collect();
+            let (id, objects) = self.signed(who, now, parents, above, &[(path, Some(&text))], "more")?;
+            all.extend(objects);
+            ids.push(id);
+            last = id;
+        }
+        self.upload(who, org, repo, all)?;
+        Ok(ids)
+    }
+
+    fn signed(
+        &self,
+        who: &Person,
+        timestamp_ns: i64,
+        parents: SmallVec<[ObjectId; 2]>,
+        depth: u64,
+        files: &[(&str, Option<&str>)],
+        message: &str,
+    ) -> Result<Signed, PlatformError> {
         let mut objects = Vec::new();
         let mut mutations = BTreeMap::new();
         for (path, content) in files {
@@ -290,11 +331,11 @@ impl World {
             mutations.insert(RepoPath::new(path)?, mutation);
         }
         let mut change = Changeset {
-            depth: self.service.engine().depth_above(&parents)?,
+            depth,
             parents,
             author: who.name.clone(),
             author_key_id: who.key.public_key().key_id,
-            timestamp_ns: self.now(),
+            timestamp_ns,
             message: message.to_string(),
             metadata: BTreeMap::new(),
             mutations,
@@ -303,8 +344,7 @@ impl World {
         change.sign(&who.key);
         let id = change.changeset_id();
         objects.push((ObjectKind::Changeset, change.encode_canonical()));
-        self.upload(who, org, repo, objects)?;
-        Ok(id)
+        Ok((id, objects))
     }
 }
 

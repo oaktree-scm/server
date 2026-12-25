@@ -478,5 +478,13 @@ fn a_slow_deployment_goes_back_and_a_person_can_go_back_too() -> TestResult {
     assert!(slow.to_string().contains("slow requests took 900 ms"), "{slow}");
     let restoring = shop.shown(&slow["by"])?;
     assert_eq!(restoring["change"], json!(one));
+    shop.report(&slow["by"], 100, None)?;
+
+    let fourth = shop.deploy(&two)?["number"].clone();
+    shop.report(&fourth, 50, None)?;
+    let input = json!({ "number": fourth, "samples": 100, "error_rate": 0.05, "p99_ms": 9.0 });
+    let failing = world.call(ana, "deployment.report_metrics", at(input))?;
+    assert_eq!(failing["state"], "rolled_back");
+    assert!(failing.to_string().contains("5.00% of requests failed"), "{failing}");
     Ok(())
 }

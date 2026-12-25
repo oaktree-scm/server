@@ -314,3 +314,97 @@ fn anyone_who_may_run_pipelines_can_search_for_a_breakage() -> TestResult {
     assert_eq!(list("searching")?["items"], json!([]));
     Ok(())
 }
+
+#[test]
+fn runs_on_single_changes_of_a_stack_do_not_mislead_a_search() -> TestResult {
+    for first in [0, 1] {
+        let setup = setup(json!({ "revert_broken": true }))?;
+        let stack = land_stack(&setup)?;
+        let run = json!({ "revision": stack[first] });
+        setup.world.call(&setup.bob, "run.start", at(run))?;
+        let mut jobs = Vec::new();
+        while let Some(job) = setup.worker.lease(&setup.world)? {
+            jobs.push(job);
+        }
+        jobs.sort_by_key(|job| job.job.change != stack[first]);
+        for job in jobs {
+            let bad = setup.holds(&job.job.tree, "broken")?;
+            setup.worker.end(&setup.world, &job, i32::from(bad))?;
+            setup.world.service.work_on_branches(setup.world.now())?;
+        }
+        setup.settle(|holds| holds("broken"))?;
+        let found = breakage(&setup, &setup.bob)?;
+        assert_eq!(found["state"], "found", "{found}");
+        assert_eq!(found["culprit"]["head"], json!(stack[2]), "{found}");
+        assert!(!setup.holds(&setup.tip()?.1, "broken")?, "it was not undone");
+    }
+    Ok(())
+}
+
+fn land_stack(setup: &Setup) -> Any<Vec<ObjectId>> {
+    let mut stack = Vec::new();
+    let mut last = setup.base;
+    for name in ["one", "broken", "three"] {
+        last = setup.world.change(&setup.bob, "acme", "core", Some(last), &[(name, Some("x\n"))])?;
+        stack.push(last);
+    }
+    setup.world.call(&setup.bob, "change.land", at(json!({ "branch": "main", "changes": stack })))?;
+    Ok(stack)
+}
+
+#[test]
+fn a_search_that_is_stopped_blames_nobody() -> TestResult {
+    let setup = setup(json!({}))?;
+    let stack = land_stack(&setup)?;
+    setup.settle(|holds| holds("broken"))?;
+    let find = |good: ObjectId, bad: ObjectId| {
+        let input = json!({ "pipeline": "test", "good": good, "bad": bad });
+        setup.world.call(&setup.bob, "breakage.find", at(input))
+    };
+    let get = |started: &Value| {
+        setup.world.call(&setup.bob, "breakage.get", at(json!({ "number": started["number"] })))
+    };
+    assert_eq!(kind_of(find(setup.base, stack[1])), Some(ErrorKind::Conflict));
+    let halted = find(setup.base, stack[2])?;
+    setup.world.service.work_on_branches(setup.world.now())?;
+    let run = get(&halted)?["runs"][0].clone();
+    setup.world.call(&setup.bob, "run.cancel", at(json!({ "number": run })))?;
+    setup.settle(|holds| holds("broken"))?;
+    let found = get(&halted)?;
+    assert_eq!((&found["state"], &found["undone_by"]), (&json!("gave_up"), &Value::Null), "{found}");
+    assert_eq!(found["note"], json!(format!("run {run} was stopped")));
+    assert_eq!(setup.tip()?.0, stack[2], "something was undone without proof");
+    Ok(())
+}
+
+#[test]
+fn a_stopped_test_or_a_check_nobody_ran_keeps_a_review_out() -> TestResult {
+    let setup = setup(json!({ "merge_queue": true }))?;
+    let number = setup.review(&setup.bob, &[("a", Some("text\n"))])?;
+    let other = setup.review(&setup.bob, &[("b", Some("text\n"))])?;
+    setup.queue(&setup.bob, number)?;
+    setup.world.service.work_on_branches(setup.world.now())?;
+    setup.queue(&setup.bob, other)?;
+    let shown = setup.world.call(&setup.bob, "review.show_queue", at(json!({})))?;
+    assert_eq!(shown["testing"]["reviews"], json!([number]), "{shown}");
+    assert_eq!(shown["waiting"][0]["review"], json!(other), "{shown}");
+    let run = shown["testing"]["runs"][0].clone();
+    setup.world.call(&setup.bob, "run.cancel", at(json!({ "number": run })))?;
+    setup.settle(|_| false)?;
+    let (state, reason) = setup.state(number)?;
+    assert_eq!((state.as_str(), reason), ("open", format!("run {run} was stopped")));
+    assert_eq!(setup.state(other)?.0, "landed");
+
+    let policy = json!({ "merge_queue": true, "required_checks": ["audit"] });
+    setup.world.call(&setup.alice, "repo.set_policy", at(json!({ "policy": policy })))?;
+    let before = setup.tip()?.0;
+    let refused = setup.queue(&setup.bob, number).map(|_| ());
+    setup.settle(|_| false)?;
+    let reason = match refused {
+        Err(error) => error.to_string(),
+        Ok(()) => setup.state(number)?.1,
+    };
+    assert!(reason.contains("audit"), "{reason}");
+    assert_eq!((setup.state(number)?.0.as_str(), setup.tip()?.0), ("open", before));
+    Ok(())
+}

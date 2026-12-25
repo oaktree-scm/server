@@ -406,3 +406,25 @@ fn jobs_nobody_can_take_do_not_hide_the_others() -> TestResult {
     assert_eq!(own.need(&world)?.job.name, "unit");
     Ok(())
 }
+
+#[test]
+fn a_log_grows_only_in_order_and_only_so_far() -> TestResult {
+    let Setup { world, alice, .. } = setup()?;
+    let one = runner(&world, &alice, "one", false)?;
+    let unit = one.need(&world)?;
+    let write = |part: u32, text: &str| {
+        let input = json!({ "place": one.place(&unit), "part": part, "text": text });
+        world.call(&one.who, "runner.write_log", input)
+    };
+    assert_eq!(kind_of(write(1, "too early\n")), Some(ErrorKind::Conflict));
+    write(0, "first\n")?;
+    assert_eq!(kind_of(write(0, "first\n")), Some(ErrorKind::Conflict), "it is there already");
+    assert_eq!(kind_of(write(1, &"x".repeat(512 * 1024 + 1))), Some(ErrorKind::Invalid));
+    assert_eq!(kind_of(write(20_000, "x")), Some(ErrorKind::Invalid));
+    write(1, "second\n")?;
+    let input = json!({ "org": "acme", "repo": "core", "number": unit.job.run, "job": unit.job.name });
+    let log = world.call(&alice, "job.log", input)?.to_string();
+    assert_eq!((log.matches("first").count(), log.matches("second").count()), (1, 1), "{log}");
+    assert!(!log.contains("too early") && !log.contains("xx"), "{log}");
+    Ok(())
+}
