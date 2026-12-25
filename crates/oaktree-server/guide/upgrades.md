@@ -17,7 +17,7 @@ Runners and caches can be upgraded at any time. A stopping runner finishes the j
 
 ## Check what you install
 
-A release is a folder with the programs, `parts.cdx.json` (every library inside, with its version, license and checksum), `manifest.json` and its signature. `oak-release` is in the sources:
+A release is a folder with the programs, `parts.cdx.json` (every library inside, with its version, license and checksum), `manifest.json` and its signature. `oak-release` is in the [proof](https://github.com/oaktree-scm/proof) repository:
 
 ```
 cargo run --release -p oaktree-release -- verify RELEASE --key PUBLIC-KEY
