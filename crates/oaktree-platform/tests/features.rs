@@ -214,6 +214,24 @@ fn a_campaign_groups_work_that_exists() -> TestResult {
 }
 
 #[test]
+fn an_experiment_shows_what_failed_most_and_only_that() -> TestResult {
+    let office = Office::open("write")?;
+    let start = json!({ "title": "Make it small", "branch": "main", "goals": [{ "name": "size", "better": "lower" }] });
+    let number = office.ask("experiment.start", start)?["number"].clone();
+    let attempts: Vec<Value> = (1..=12)
+        .flat_map(|kind| (0..kind).map(move |n| (kind, n)))
+        .map(|(kind, n)| json!({ "idea": format!("idea {kind} {n}"), "failure": format!("failure {kind}") }))
+        .collect();
+    office.ask("experiment.submit", json!({ "number": number, "attempts": attempts }))?;
+    let shown = office.ask("experiment.get", json!({ "number": number }))?;
+    let dead_ends = shown["dead_ends"].as_array().ok_or("no list")?;
+    let times: Vec<u64> = dead_ends.iter().filter_map(|one| one["times"].as_u64()).collect();
+    assert_eq!(times, [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
+    assert_eq!(dead_ends[0]["failure"], "failure 12");
+    Ok(())
+}
+
+#[test]
 fn an_experiment_can_be_followed_and_stopped() -> TestResult {
     let office = Office::open("write")?;
     let start = json!({ "title": "Make it small", "branch": "main", "goals": [{ "name": "size", "better": "lower" }] });

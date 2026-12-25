@@ -16,11 +16,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::ops::ControlFlow;
 
 const RELEASES: &str = "repo.releases";
 pub const RELEASE_MANIFEST: &[u8] = b"oaktree.release.v1";
 pub const YANK_NOTICE: &[u8] = b"oaktree.release.yank.v1";
 const MOST_ASSETS: usize = 1000;
+const RELEASES_AT_ONCE: usize = 4;
 const MOST_CHANGES_LISTED: usize = 1000;
 const LONGEST_REASON: usize = 4096;
 const RESERVED_NAMES: [&str; 3] = ["latest", "assets", "publish"];
@@ -322,29 +324,29 @@ impl PlatformService {
         change: &ObjectId,
     ) -> Result<Option<(String, ObjectId)>, PlatformError> {
         let component = component_of(tag);
-        let mut held = published(tx, repo_id)?;
-        held.retain(|one| one.tag != tag && component_of(&one.tag) == component);
-        for one in held {
-            if one.change != *change && self.engine().is_ancestor(&one.change, change)? {
-                return Ok(Some((one.tag, one.change)));
+        let others = |one: &Release| one.tag != tag && component_of(&one.tag) == component;
+        for (_, tag, released) in published(tx, repo_id, others)? {
+            if released != *change && self.engine().is_ancestor(&released, change)? {
+                return Ok(Some((tag, released)));
             }
         }
         Ok(None)
     }
 }
 
-fn published(tx: &mut Transaction, repo_id: &str) -> Result<Vec<Release>, PlatformError> {
-    let prefix = format!("{repo_id}/");
-    let all: Vec<(String, Release)> = tx.list(RELEASES, &prefix, None, usize::MAX)?;
-    let mut held: Vec<Release> = all
-        .into_iter()
-        .map(|(_, one)| one)
-        .filter(|one| one.published.is_some())
-        .collect();
-    held.sort_by_key(|one| {
-        let at = one.published.as_ref().map(|signed| signed.content.published_at_ns);
-        std::cmp::Reverse(at)
-    });
+fn published(
+    tx: &mut Transaction,
+    repo_id: &str,
+    wanted: impl Fn(&Release) -> bool,
+) -> Result<Vec<(i64, String, ObjectId)>, PlatformError> {
+    let mut held = Vec::new();
+    tx.each(RELEASES, &format!("{repo_id}/"), None, RELEASES_AT_ONCE, |_, one: Release, _| {
+        if let Some(signed) = one.published.as_ref().filter(|_| wanted(&one)) {
+            held.push((signed.content.published_at_ns, one.tag, one.change));
+        }
+        ControlFlow::Continue(())
+    })?;
+    held.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
     Ok(held)
 }
 
@@ -751,10 +753,10 @@ impl Run for GetRelease {
         let repo_id = cx.target().id.clone();
         let missing = || PlatformError::NotFound(format!("release '{}'", self.tag));
         if self.tag == "latest" {
-            return published(cx.tx, &repo_id)?
-                .into_iter()
-                .find(|one| !one.prerelease && one.yanked.is_none())
-                .ok_or_else(missing);
+            let finished = |one: &Release| !one.prerelease && one.yanked.is_none();
+            let newest = published(cx.tx, &repo_id, finished)?.into_iter().next();
+            let (_, tag, _) = newest.ok_or_else(missing)?;
+            return load(cx.tx, &repo_id, &tag);
         }
         let release = load(cx.tx, &repo_id, &self.tag)?;
         if release.published.is_none() && !may_see_drafts(cx.permit) {

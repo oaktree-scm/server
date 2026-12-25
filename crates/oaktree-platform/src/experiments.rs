@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 const EXPERIMENTS: &str = "repo.experiments";
 const ATTEMPTS: &str = "repo.attempts";
@@ -413,10 +414,13 @@ fn briefing(
     experiment: Experiment,
 ) -> Result<Briefing, PlatformError> {
     let prefix = format!("{}/", place(repo_id, experiment.number));
-    let all: Vec<(String, DeadEnd)> = tx.list(DEAD_ENDS, &prefix, None, usize::MAX)?;
-    let mut dead_ends: Vec<DeadEnd> = all.into_iter().map(|(_, one)| one).collect();
-    dead_ends.sort_by_key(|one| std::cmp::Reverse(one.times));
-    dead_ends.truncate(DEAD_ENDS_SHOWN);
+    let mut dead_ends: Vec<DeadEnd> = Vec::new();
+    tx.each(DEAD_ENDS, &prefix, None, usize::MAX, |_, one: DeadEnd, _| {
+        let rank = dead_ends.partition_point(|held| held.times >= one.times);
+        dead_ends.insert(rank, one);
+        dead_ends.truncate(DEAD_ENDS_SHOWN);
+        ControlFlow::Continue(())
+    })?;
     Ok(Briefing {
         experiment,
         dead_ends,
