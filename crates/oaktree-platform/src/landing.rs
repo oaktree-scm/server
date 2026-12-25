@@ -20,6 +20,7 @@ use oaktree_auth::{
     SecretSearch, audit_permit, load_account,
 };
 use oaktree_core::{Changeset, RepoPath};
+use oaktree_derive::DerivationEngine;
 use oaktree_crypto::{ObjectId};
 use oaktree_derive::TreeStager;
 use oaktree_merge::{
@@ -103,28 +104,54 @@ fn landed_place(repo_id: &str, target_ref: &str, id: &ObjectId) -> String {
     format!("{repo_id}/{}/{target_ref}", id.to_hex())
 }
 
-pub fn landed_as(
-    tx: &mut Transaction,
-    repo_id: &str,
-    branch: &str,
-    submitted: &ObjectId,
-) -> Result<Option<ObjectId>, PlatformError> {
-    match branch_ref(branch) {
-        Ok(target) => Ok(tx.get(LANDED, &landed_place(repo_id, &target, submitted))?),
-        Err(_) => Ok(None),
+struct Branch<'a> {
+    engine: &'a DerivationEngine,
+    repo_id: &'a str,
+    target_ref: &'a str,
+    tip: Option<ObjectId>,
+}
+
+impl Branch<'_> {
+    fn landed(
+        &self,
+        tx: &mut Transaction,
+        submitted: &ObjectId,
+    ) -> Result<Option<ObjectId>, PlatformError> {
+        let place = landed_place(self.repo_id, self.target_ref, submitted);
+        let (Some(tip), Some(landed)) = (self.tip, tx.get::<ObjectId>(LANDED, &place)?) else {
+            return Ok(None);
+        };
+        let is_there = landed == tip || self.engine.is_ancestor(&landed, &tip)?;
+        Ok(is_there.then_some(landed))
     }
 }
 
+pub fn landed_as(
+    engine: &DerivationEngine,
+    tx: &mut Transaction,
+    repo_id: &str,
+    branch: (&str, ObjectId),
+    submitted: &ObjectId,
+) -> Result<Option<ObjectId>, PlatformError> {
+    let (name, tip) = branch;
+    let Ok(target) = branch_ref(name) else {
+        return Ok(None);
+    };
+    Branch { engine, repo_id, target_ref: &target, tip: Some(tip) }.landed(tx, submitted)
+}
+
 fn already_landed(
+    engine: &DerivationEngine,
     tx: &mut Transaction,
     repo_id: &str,
     landing: &StackLanding,
+    tip: Option<ObjectId>,
 ) -> Result<Option<Vec<LandedChangeset>>, PlatformError> {
+    let branch = Branch { engine, repo_id, target_ref: &landing.target_ref, tip };
     let mut changes = Vec::with_capacity(landing.stack.len());
     for changeset in &landing.stack {
         let submitted_id = changeset.changeset_id();
-        let place = landed_place(repo_id, &landing.target_ref, &submitted_id);
-        match tx.get::<ObjectId>(LANDED, &place)? {
+        match branch.landed(tx, &submitted_id)? {
             Some(landed_id) => changes.push(LandedChangeset {
                 submitted_id,
                 landed_id,
@@ -272,7 +299,8 @@ impl PlatformService {
             };
             let permit = self.auth().authorize::<Land, RepoRef>(tx, caller, name, now_ns)?;
             let repo = require_repo(tx, &permit.target().id)?;
-            if let Some(changes) = already_landed(tx, &repo.id, landing)? {
+            let tip = tx.ref_target(&repo.id, &landing.target_ref)?;
+            if let Some(changes) = already_landed(self.engine(), tx, &repo.id, landing, tip)? {
                 return Ok(Examination::AlreadyLanded(changes));
             }
             let gate = Gate {
@@ -370,7 +398,11 @@ impl PlatformService {
                 reason: fence_violation,
             },
             Err(MergeError::Refused(reason)) => {
-                match self.catalog().look(|tx| already_landed(tx, &repo.id, landing))? {
+                let landed = self.catalog().look(|tx| {
+                    let tip = tx.ref_target(&repo.id, &landing.target_ref)?;
+                    already_landed(self.engine(), tx, &repo.id, landing, tip)
+                })?;
+                match landed {
                     Some(changes) => LandReport::AlreadyLanded { changes },
                     None => return Err(blocked(reason)),
                 }
@@ -398,7 +430,7 @@ impl PlatformService {
                 };
                 let permit = auth.authorize::<Land, RepoRef>(tx, &caller, name, now_ns)?;
                 let repo = require_repo(tx, &permit.target().id)?;
-                if already_landed(tx, &repo.id, &landing)?.is_some() {
+                if already_landed(&engine, tx, &repo.id, &landing, landed.parent)?.is_some() {
                     return Err(blocked("this was landed already"));
                 }
                 Rules {

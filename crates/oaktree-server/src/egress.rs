@@ -1,3 +1,4 @@
+use crate::seats::Seats;
 use bytes::Bytes;
 use http::Request;
 use http_body_util::{BodyExt, Full};
@@ -18,12 +19,15 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
+const CALLS_AT_ONCE: usize = 256;
+const CALLS_EACH: usize = 16;
 const TIME_TO_CONNECT: Duration = Duration::from_secs(10);
 
 pub struct Outside {
     rules: EgressRules,
     tls: Arc<ClientConfig>,
     runtime: Handle,
+    calls: Arc<Seats<String>>,
 }
 
 impl Outside {
@@ -36,6 +40,7 @@ impl Outside {
             rules,
             tls: outside_client_config(roots, &[b"http/1.1"])?,
             runtime,
+            calls: Seats::new(CALLS_EACH),
         })
     }
 
@@ -130,6 +135,11 @@ where
 
 impl Egress for Outside {
     fn send(&self, request: Outbound) -> Result<Inbound, String> {
+        let busy = || "too many calls are waiting for an answer; try again soon".to_string();
+        if self.calls.total() >= CALLS_AT_ONCE {
+            return Err(busy());
+        }
+        let _seat = self.calls.take(request.asked_by.clone()).ok_or_else(busy)?;
         self.runtime.block_on(self.fetch(request))
     }
 }

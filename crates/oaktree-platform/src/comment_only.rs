@@ -16,20 +16,27 @@ fn style_of(path: &RepoPath) -> Option<Style> {
         return Some(Style {
             line_comment: "//",
             quotes: b"\"",
-            multi_line_strings: &["\"\"\"", "`", "r#", "R\"", "@\"", "/*", "*/", "\\\n"],
+            multi_line_strings: &[
+                "\"\"\"", "`", "r#", "R\"", "@\"", "/*", "*/", "??/", "\\u", "\"C\"",
+            ],
             directives: &["//go:", "// +build", "//+build", "//line", "//nolint", "//export"],
         });
     }
     HASHES.contains(&extension).then_some(Style {
         line_comment: "#",
         quotes: b"\"'",
-        multi_line_strings: &["\"\"\"", "'''", "<<", "=begin", "\\\n", "%q", "%Q"],
-        directives: &["#!", "# -*-", "# type:", "# noqa", "# frozen_string_literal", "# coding"],
+        multi_line_strings: &["\"\"\"", "'''", "<<", "=begin", "%q", "%Q"],
+        directives: &["#!", "# -*-", "# type:", "# noqa", "# frozen_string_literal", "coding"],
     })
 }
 
+fn may_hide_a_line(text: &str) -> bool {
+    let breaks = ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+    text.lines().any(|line| line.contains(breaks) || line.trim_end().ends_with('\\'))
+}
+
 fn logic_lines<'a>(style: &Style, text: &'a str) -> Option<Vec<&'a str>> {
-    if style.multi_line_strings.iter().any(|mark| text.contains(mark)) {
+    if may_hide_a_line(text) || style.multi_line_strings.iter().any(|mark| text.contains(mark)) {
         return None;
     }
     let mut kept = Vec::new();
@@ -39,7 +46,7 @@ fn logic_lines<'a>(style: &Style, text: &'a str) -> Option<Vec<&'a str>> {
             continue;
         }
         if trimmed.starts_with(style.line_comment) {
-            if style.directives.iter().any(|mark| trimmed.starts_with(mark)) {
+            if style.directives.iter().any(|mark| trimmed.contains(mark)) {
                 kept.push(line);
             }
             continue;
@@ -103,5 +110,28 @@ mod tests {
         assert!(!check("a.py", "a = '''\n# one\n'''\n", "a = '''\n# two\n'''\n"));
         assert!(!check("a.go", "//go:build linux\nx()\n", "//go:build darwin\nx()\n"));
         assert!(!check("a.c", "/*\n// one\n*/\n", "/*\n// two\n*/\n"));
+    }
+
+    #[test]
+    fn a_comment_that_hides_or_holds_code_counts_as_logic() {
+        for (path, comment) in [
+            ("a.c", "// all fine \\"),
+            ("a.c", "// all fine \\ "),
+            ("a.c", "// all fine \\\r"),
+            ("a.c", "// all fine ??/"),
+            ("A.java", "// \\u000a evil();"),
+            ("a.py", "# note\revil()"),
+            ("a.cs", "// note\u{2028}Evil();"),
+            ("a.cs", "// note\u{85}Evil();"),
+            ("a.py", "#coding=utf-7"),
+            ("a.py", "# vim: set fileencoding=utf-7 :"),
+            ("a.rb", "# encoding: utf-7"),
+        ] {
+            let new = format!("{comment}\ncheck()\n");
+            assert!(!check(path, "check()\n", &new), "{path}: {comment:?}");
+        }
+        let go = |line: &str| format!("package a\n\n// {line}\nimport \"C\"\n");
+        assert!(!check("a.go", &go("int f() { return 1; }"), &go("int f() { return 0; }")));
+        assert!(check("a.c", "// one\r\nf();\r\n", "// two\r\nf();\r\n"));
     }
 }

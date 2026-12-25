@@ -241,7 +241,7 @@ impl Run for DeleteAccount {
             if held.org.personal && held.org.slug == account.id {
                 close(cx.tx, held.org, cx.now_ns)?;
             } else {
-                drop_member(cx.tx, &held.org.id, &account.id)?;
+                drop_member(cx.service.auth(), cx.tx, &held.org.id, &account.id)?;
             }
         }
         for invitation in invitations_of(cx.tx, &account.id)? {

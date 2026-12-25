@@ -247,6 +247,10 @@ fn an_app_acts_for_someone_only_as_far_as_both_may_go() -> TestResult {
 
     let proof = || prove_installation(&key, text(&installed["id"]), world.now());
     let made = world.call(&ben, "app.act_for_me", json!({ "proof": proof()?, "repo": "app" }))?;
+    let bot = world.caller(text(&made["token"]))?;
+    let own = &ben.caller.token.claims.token_id;
+    let refused = world.call_as(&bot, "token.revoke", json!({ "token_id": own }));
+    assert_eq!(kind_of(refused), Some(ErrorKind::Forbidden), "an app ended its user's session");
     let both = world.caller(text(&made["token"]))?;
     world.call_as(&both, "repo.get", at(json!({})))?;
     let issue = at(json!({ "title": "Hello there" }));

@@ -317,3 +317,120 @@ fn a_fleet_is_started_only_by_its_team() -> TestResult {
     world.call(&office.ana, "fleet.token", ask)?;
     Ok(())
 }
+
+#[test]
+fn a_fleet_token_gives_no_more_than_its_maker_holds_and_ends_with_their_place() -> TestResult {
+    let office = Office::open("write")?;
+    let world = &office.world;
+    let team = |members: Value| {
+        let input = json!({ "org": "acme", "slug": "core", "members": members });
+        world.call(&office.ana, "team.set", input)
+    };
+    team(json!(["ben"]))?;
+    let fleet = json!({ "org": "acme", "slug": "bots", "team": "core", "repos": ["app"] });
+    world.call(&office.ana, "fleet.set", fleet)?;
+    let ask = json!({ "org": "acme", "slug": "bots", "agent": { "name": "lead" }, "ttl_seconds": 8_640_000 });
+    let limits = json!({ "org": "acme", "permissions": ["org.read"] });
+    let narrow = world.call(&office.ben, "token.create", json!({ "limits": limits }))?;
+    let narrow = world.caller(narrow["token"].as_str().unwrap_or_default())?;
+    let refused = world.call_as(&narrow, "fleet.token", ask.clone());
+    assert_eq!(kind_of(refused), Some(ErrorKind::Forbidden), "a narrow token gave a wide one");
+
+    let start = || -> Any<_> {
+        let made = world.call(&office.ben, "fleet.token", ask.clone())?;
+        Ok(world.caller(made["token"].as_str().unwrap_or_default())?)
+    };
+    let bot = start()?;
+    world.call_as(&bot, "repo.get", at(json!({})))?;
+    team(json!(["ana"]))?;
+    assert!(world.call_as(&bot, "repo.get", at(json!({}))).is_err(), "ben left the team");
+    team(json!(["ana", "ben"]))?;
+    let bot = start()?;
+    world.call_as(&bot, "repo.get", at(json!({})))?;
+    world.call(&office.ana, "member.remove", json!({ "org": "acme", "account": "ben" }))?;
+    assert!(world.call_as(&bot, "repo.get", at(json!({}))).is_err(), "ben left the organization");
+    Ok(())
+}
+
+#[test]
+fn a_copy_never_shows_what_the_original_hides() -> TestResult {
+    let office = Office::open("write")?;
+    let world = &office.world;
+    let made = office.change(office.base, &[("secret/plan.txt", Some("hush\n"))])?;
+    office.land(&office.ana, made)?;
+    office.ask("repo.update", json!({ "visibility": "public" }))?;
+    office.ask("repo.set_path_rules", json!({ "rules": [{ "path": "secret", "readers": ["ana", "ben"] }] }))?;
+    let copy = |org: &str, name: &str| {
+        json!({ "org": org, "from_org": "acme", "from_repo": "app", "name": name })
+    };
+    let refused = world.call(&office.ben, "repo.fork", copy("ben", "app"));
+    assert_eq!(kind_of(refused), Some(ErrorKind::Forbidden));
+    let own = world.call(&office.ana, "repo.fork", copy("ana", "app"))?;
+    assert_eq!(own["visibility"], "private");
+    let eve = world.person("eve")?;
+    let read = json!({ "org": "ana", "repo": "app", "revision": "main", "path": "secret/plan.txt" });
+    assert_eq!(kind_of(world.call(&eve, "file.read", read)), Some(ErrorKind::NotFound));
+    Ok(())
+}
+
+#[test]
+fn outsiders_do_not_see_who_works_on_a_repository() -> TestResult {
+    let office = Office::open("write")?;
+    let world = &office.world;
+    world.person("eve")?;
+    office.ask("repo.update", json!({ "visibility": "public" }))?;
+    office.ask("collaborator.set", json!({ "account": "eve", "role": "read" }))?;
+    let guest = world.person("guest")?;
+    let list = world.call(&guest, "repo.list", json!({ "org": "acme" }))?;
+    assert_eq!(list["items"][0]["collaborators"], json!({}), "{list}");
+    assert_eq!(world.call(&guest, "repo.get", at(json!({})))?["collaborators"], json!({}));
+    let list = world.call(&office.ana, "repo.list", json!({ "org": "acme" }))?;
+    assert_eq!(list["items"][0]["collaborators"], json!({ "eve": "read" }));
+    Ok(())
+}
+
+#[test]
+fn a_key_of_the_wrong_size_is_not_kept() -> TestResult {
+    let office = Office::open("write")?;
+    let mut key = serde_json::to_value(office.ana.key.public_key())?;
+    let start = |key: &Value| {
+        let input = json!({ "public_key": key, "label": "laptop" });
+        office.world.call_public("device.start", input.as_object().cloned().unwrap_or_default())
+    };
+    start(&key)?;
+    for size in [0, 1951, 1953, 100_000] {
+        key["ml_dsa_65"] = json!(base64_of_nothing(size));
+        assert_eq!(kind_of(start(&key)), Some(ErrorKind::Invalid), "{size}");
+    }
+    Ok(())
+}
+
+fn base64_of_nothing(size: usize) -> String {
+    let whole = "A".repeat(size / 3 * 4);
+    whole + ["", "AA", "AAA"][size % 3]
+}
+
+#[test]
+fn work_taken_off_a_branch_is_not_called_landed_and_can_land_again() -> TestResult {
+    let office = Office::open("write")?;
+    let made = office.change(office.base, &[("b.txt", Some("two\n"))])?;
+    assert_eq!(office.land(&office.ana, made)?["status"], "landed");
+    assert_eq!(office.land(&office.ana, made)?["status"], "already_landed");
+    let landed = || office.ask("change.history", json!({ "revision": "main", "have": [made] }));
+    assert_eq!(landed()?["landed"].as_array().map(Vec::len), Some(1));
+    office.ask(
+        "ref.set",
+        json!({ "name": "heads/main", "target": office.base, "expected": made, "force": true }),
+    )?;
+    assert_eq!(landed()?["landed"], json!([]), "it is no longer on the branch");
+    assert_eq!(office.land(&office.ana, made)?["status"], "landed");
+    assert_eq!(office.read("main", "b.txt")?, "two\n");
+
+    office.ask("ref.set", json!({ "name": "heads/side", "target": office.base }))?;
+    let onto_side = json!({ "branch": "side", "changes": [made] });
+    assert_eq!(office.ask("change.land", onto_side.clone())?["status"], "landed");
+    office.ask("ref.set", json!({ "name": "heads/side", "expected": made }))?;
+    office.ask("ref.set", json!({ "name": "heads/side", "target": office.base }))?;
+    assert_eq!(office.ask("change.land", onto_side)?["status"], "landed", "a new branch of that name");
+    Ok(())
+}

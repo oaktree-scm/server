@@ -21,6 +21,7 @@ const LARGEST_HEADERS: u64 = 128 * 1024;
 const TIME_FOR_HANDSHAKE: Duration = Duration::from_secs(10);
 const TIME_FOR_HEADERS: Duration = Duration::from_secs(20);
 const LONGEST_STALL: Duration = Duration::from_secs(60);
+const PIECE: usize = 64 << 10;
 
 type Sending = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 
@@ -146,8 +147,12 @@ async fn send(stream: &mut Sending, response: axum::response::Response) -> Resul
     let slow = |_| "the client stopped reading".to_string();
     stream.send_response(Response::from_parts(head, ())).await.map_err(gone)?;
     while let Some(frame) = body.frame().await {
-        if let Ok(data) = frame.map_err(|e| e.to_string())?.into_data() {
-            timeout(LONGEST_STALL, stream.send_data(data)).await.map_err(slow)?.map_err(gone)?;
+        if let Ok(mut data) = frame.map_err(|e| e.to_string())?.into_data() {
+            while !data.is_empty() {
+                let piece = data.split_to(data.len().min(PIECE));
+                let sent = timeout(LONGEST_STALL, stream.send_data(piece)).await;
+                sent.map_err(slow)?.map_err(gone)?;
+            }
         }
     }
     timeout(LONGEST_STALL, stream.finish()).await.map_err(slow)?.map_err(gone)

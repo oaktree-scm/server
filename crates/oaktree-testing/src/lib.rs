@@ -91,16 +91,29 @@ impl Bench {
         files: &[(&str, Option<&[u8]>)],
         message: &str,
     ) -> Any<Made> {
+        let files: Vec<_> =
+            files.iter().map(|(path, content)| (*path, *content, FileMode::Regular)).collect();
+        self.change_of(author, key, parent, &files, message)
+    }
+
+    pub fn change_of(
+        &self,
+        author: &str,
+        key: &HybridKeypair,
+        parent: Option<ObjectId>,
+        files: &[(&str, Option<&[u8]>, FileMode)],
+        message: &str,
+    ) -> Any<Made> {
         let mut frames = Vec::new();
         let mut mutations = BTreeMap::new();
-        for (path, content) in files {
+        for (path, content, mode) in files {
             let mutation = match content {
                 Some(content) => {
                     let (blob_id, parts) = encode_blob(ChunkerParams::default(), content);
                     frames.extend(parts.into_iter().map(|(kind, raw)| RawCasWireFrame::plain(kind, raw)));
                     FileMutation::Upsert {
                         blob_id,
-                        mode: FileMode::Regular,
+                        mode: *mode,
                         size: content.len() as u64,
                     }
                 }

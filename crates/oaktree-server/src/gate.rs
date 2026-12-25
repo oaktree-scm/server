@@ -55,6 +55,7 @@ pub struct App {
     pub transfers: Semaphore,
     pub requests: Arc<Semaphore>,
     pub callers: Arc<Seats<String>>,
+    pub addresses: Arc<Seats<String>>,
     pub buffers: Arc<Buffers>,
     pub watchers: Arc<Seats<String>>,
     pub draining: watch::Receiver<bool>,
@@ -89,6 +90,7 @@ impl App {
             transfers: Semaphore::new(EXPORTS_AT_ONCE),
             requests: Arc::new(Semaphore::new(limits.requests)),
             callers: Seats::new(limits.requests_per_caller),
+            addresses: Seats::new(limits.requests_per_address),
             buffers: Buffers::new(limits.buffer_bytes),
             watchers: Seats::new(limits.watches_per_caller),
             metrics: Metrics::default(),
@@ -376,13 +378,19 @@ pub async fn around(State(app): State<Arc<App>>, request: Request, next: Next) -
         .extensions()
         .get::<MatchedPath>()
         .map_or_else(|| "none".to_string(), |path| path.as_str().to_string());
-    let mut response = match Arc::clone(&app.requests).try_acquire_owned() {
-        Err(_) => Refusal::wait(ErrorKind::Unavailable, "the server is busy", 1000).into_response(),
-        Ok(turn) => match AssertUnwindSafe(SINCE.scope(Since::default(), next.run(request)))
+    let (parts, body) = request.into_parts();
+    let seat = app.addresses.take(app.peer(&parts));
+    let request = Request::from_parts(parts, body);
+    let mut response = match (seat, Arc::clone(&app.requests).try_acquire_owned()) {
+        (None, _) => too_many().into_response(),
+        (_, Err(_)) => {
+            Refusal::wait(ErrorKind::Unavailable, "the server is busy", 1000).into_response()
+        }
+        (Some(seat), Ok(turn)) => match AssertUnwindSafe(SINCE.scope(Since::default(), next.run(request)))
             .catch_unwind()
             .await
         {
-            Ok(response) => holding(response, turn),
+            Ok(response) => holding(response, (seat, turn)),
             Err(_) => Refusal::internal("a handler panicked").into_response(),
         },
     };

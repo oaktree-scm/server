@@ -1,14 +1,15 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use oaktree_client::Transport;
 use oaktree_server::backing::root_key;
-use oaktree_server::backup::{open_vault, over, read_point, restore_backup};
+use oaktree_server::backup::{Vault, open_vault, over, read_point, restore_backup};
 use oaktree_server::config::{Backups, Config};
 use oaktree_server::node::back_up_once;
 use oaktree_testing::bucket::{FakeBucket, bucketed, real_bucket};
 use oaktree_testing::safekeeping::backups_to;
 use oaktree_testing::together::founded;
 use oaktree_testing::{Any, Bench, Person, Server, free_address};
-use oaktree_storage::{ObjectKind, RawCasWireFrame};
+use oaktree_crypto::ObjectId;
+use oaktree_storage::{ObjectKind, RawCasWireFrame, StorageError};
 use serde_json::json;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -164,6 +165,93 @@ async fn removing_old_backups_keeps_what_the_others_need() -> Any<()> {
     let again = server.restored(&rules, None).await?;
     check(&again, &ana, &[("a.txt", true)], 0).await?;
     again.stop().await;
+    server.stop().await;
+    Ok(())
+}
+
+struct StopsBeforeTheEnd(Arc<dyn Vault>);
+
+impl Vault for StopsBeforeTheEnd {
+    fn missing(&self, ids: Vec<ObjectId>) -> Result<Vec<ObjectId>, StorageError> {
+        self.0.missing(ids)
+    }
+
+    fn keep(&self, frames: &[RawCasWireFrame]) -> Result<(), StorageError> {
+        self.0.keep(frames)
+    }
+
+    fn fetch(
+        &self,
+        ids: &[ObjectId],
+        each: &mut dyn FnMut(&[RawCasWireFrame]) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        self.0.fetch(ids, each)
+    }
+
+    fn notes(&self) -> Result<Vec<String>, StorageError> {
+        self.0.notes()
+    }
+
+    fn read_point(&self, name: &str) -> Result<Vec<u8>, StorageError> {
+        self.0.read_point(name)
+    }
+
+    fn write_point(&self, name: &str, bytes: Vec<u8>) -> Result<(), StorageError> {
+        if name.starts_with(char::is_numeric) {
+            return Err(StorageError::StoreUnavailable("the power went out".to_string()));
+        }
+        self.0.write_point(name, bytes)
+    }
+
+    fn drop_point(&self, name: &str) -> Result<(), StorageError> {
+        self.0.drop_point(name)
+    }
+
+    fn drop_all_but(
+        &self,
+        wanted: &HashSet<ObjectId>,
+        still_ours: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<usize, StorageError> {
+        self.0.drop_all_but(wanted, still_ours)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_that_stopped_midway_leaves_no_gap_in_the_next() -> Any<()> {
+    let dir = tempfile::tempdir()?;
+    let rules = backups_to(Some(dir.path()), None);
+    let server = Server::start().await?;
+    let ana = server.person("ana").await?;
+    ana.ask("repo.create", json!({ "org": "ana", "name": "app" })).await?;
+    server.back_up(&rules).await?;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let one = Bench::default().change("ana", &ana.key, None, &[("a.txt", Some(b"one\n"))], "One")?;
+    ana.land("ana", "app", one).await?;
+    let cas = Arc::clone(server.node.app.service.cas());
+    let (_, parts) = cas.encode_blob(b"one\n");
+    let frames = parts.iter().map(|(kind, bytes)| RawCasWireFrame::packed(*kind, bytes));
+    let frames: Vec<RawCasWireFrame> = frames.collect::<Result<_, _>>()?;
+    cas.collect(&frames.iter().map(|frame| frame.id).collect(), Duration::ZERO)?;
+
+    let root = Arc::new(root_key(&server.node.app.config, false)?);
+    let service = Arc::clone(&server.node.app.service);
+    let (own, again) = (rules.clone(), Arc::clone(&root));
+    let vault = StopsBeforeTheEnd(open_vault(&rules).await?);
+    let work = move || {
+        let stopped = back_up_once(&service, &vault, &again, &own);
+        (stopped, vault)
+    };
+    let (stopped, vault) = tokio::task::spawn_blocking(work).await?;
+    assert!(stopped.is_err());
+    assert_eq!(vault.points()?.len(), 1, "a backup that stopped is not listed");
+    drop(vault);
+    cas.put_raw_wire_batch_verified(&frames)?;
+    server.back_up(&rules).await?;
+    let restored = server.restored(&rules, None).await?;
+    check(&restored, &ana, &[("a.txt", true)], 0).await?;
+    restored.stop().await;
+    let vault = open_vault(&rules).await?;
+    assert_eq!((vault.points()?.len(), vault.notes()?.len()), (2, 2), "nothing is left unfinished");
     server.stop().await;
     Ok(())
 }

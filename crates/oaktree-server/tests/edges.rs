@@ -241,6 +241,7 @@ async fn outgoing_calls_stay_off_private_networks() -> Any<()> {
         };
         let outside = Outside::new(rules, &TrustedRoots::System, Handle::current())?;
         let request = Outbound {
+            asked_by: "ana".to_string(),
             url: url.parse()?,
             method: "POST".to_string(),
             headers: vec![("Host".to_string(), "evil".to_string())],
@@ -258,6 +259,39 @@ async fn outgoing_calls_stay_off_private_networks() -> Any<()> {
     assert_eq!(call(true, &url).await?, Ok(302));
     let request = answered.await??;
     assert!(request.starts_with("POST /hook?x=1 HTTP/1.1") && !request.contains("evil"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_answers_from_elsewhere_hold_up_only_who_asked() -> Any<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    let rules = EgressRules { allow_private_networks: true };
+    let outside = Arc::new(Outside::new(rules, &TrustedRoots::System, Handle::current())?);
+    let call = |who: &str, seconds: u64| {
+        let (outside, url, who) = (Arc::clone(&outside), url.clone(), who.to_string());
+        tokio::task::spawn_blocking(move || {
+            outside.send(Outbound {
+                asked_by: who,
+                url: url.parse().map_err(|e| format!("{e}"))?,
+                method: "GET".to_string(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                timeout: Duration::from_secs(seconds),
+            })
+        })
+    };
+    let waiting: Vec<_> = (0..16).map(|_| call("eve", 4)).collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let refused = call("eve", 4).await?.err().unwrap_or_default();
+    assert!(refused.contains("too many calls"), "{refused}");
+    let other = call("ana", 1).await?.err().unwrap_or_default();
+    assert!(other.contains("too long"), "{other}");
+    for one in waiting {
+        assert!(one.await?.is_err());
+    }
+    let later = call("eve", 1).await?.err().unwrap_or_default();
+    assert!(later.contains("too long"), "{later}");
     Ok(())
 }
 

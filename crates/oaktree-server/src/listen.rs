@@ -3,6 +3,7 @@ use crate::ServerError;
 use crate::acme::Challenges;
 use crate::gate::{Peer, holding};
 use crate::seats::{Seat, Seats, neighborhood};
+use crate::stalls::Stalls;
 use axum::Router;
 use axum::body::Body;
 use http::Request;
@@ -41,6 +42,7 @@ pub struct Doors {
     pub each: Arc<Seats<String>>,
     pub idle: Duration,
     pub drain: Duration,
+    pub stalled: Duration,
     pub draining: watch::Receiver<bool>,
 }
 
@@ -215,14 +217,16 @@ where
 {
     let pulse = Pulse::new();
     let beats = Arc::clone(&pulse);
+    let stalls = Arc::new(Stalls::default());
+    let watching = Arc::clone(&stalls);
     let service = service_fn(move |request: Request<Incoming>| {
         let beat = beats.beat();
-        let router = router.clone();
+        let (router, watching) = (router.clone(), Arc::clone(&watching));
         async move {
             let mut request = request.map(Body::new);
             request.extensions_mut().insert(Peer(peer));
             let Ok(response) = router.oneshot(request).await;
-            Ok::<_, Infallible>(holding(response, beat))
+            Ok::<_, Infallible>(holding(response, beat).map(|body| watching.watch(body)))
         }
     });
     let mut builder = Builder::new(TokioExecutor::new());
@@ -249,6 +253,7 @@ where
             return;
         }
         () = pulse.quiet_for(doors.idle) => {}
+        () = stalls.keep_dropping(doors.stalled) => {}
         () = drained(&doors.draining) => {}
     }
     connection.as_mut().graceful_shutdown();

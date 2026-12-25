@@ -517,9 +517,9 @@ impl Run for RevokeToken {
         let mine = &cx.permit.token().claims;
         let agent_may = mine.token_id == self.token_id
             || record.ancestors.contains(&mine.token_id);
-        if mine.agent.is_some() && !agent_may {
+        if (mine.agent.is_some() || mine.via_installation.is_some()) && !agent_may {
             return Err(PlatformError::Blocked(
-                "an agent can only revoke its own tokens and those it created".to_string(),
+                "an agent or an app can only revoke its own tokens and those it created".to_string(),
             ));
         }
         cx.service
@@ -647,7 +647,7 @@ impl Run for RemoveServiceAccount {
         save_account(cx.tx, &account)?;
         cx.service.auth().revoke_all(cx.tx, &format!("account:{}", account.id))?;
         if load_member(cx.tx, &org_id, &account.id)?.is_some() {
-            drop_member(cx.tx, &org_id, &account.id)?;
+            drop_member(cx.service.auth(), cx.tx, &org_id, &account.id)?;
         }
         cx.emit("service_account.removed", json!({ "account": account.id }))?;
         Ok(account.into())

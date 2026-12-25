@@ -402,9 +402,15 @@ impl Run for ListRepos {
             after = batch.last().map(|(key, _)| key.clone());
             for (key, _) in batch {
                 let id = key[prefix.len()..].to_string();
-                let repo = require_repo(cx.tx, &id)?;
-                let wanted = repo.deleted_at_ns.is_some() == self.deleted;
-                if wanted && load_repo_grant(cx.tx, &token, &repo)?.contains(needed) {
+                let mut repo = require_repo(cx.tx, &id)?;
+                if repo.deleted_at_ns.is_some() != self.deleted {
+                    continue;
+                }
+                let grant = load_repo_grant(cx.tx, &token, &repo)?;
+                if !grant.contains(Permissions::READ_ORG) {
+                    repo.collaborators.clear();
+                }
+                if grant.contains(needed) {
                     found.push((id, repo));
                 }
             }
@@ -707,15 +713,18 @@ impl Run for ForkRepo {
         }
         let source = require_repo(cx.tx, &from.target().id)?;
         let org_id = cx.target().id.clone();
-        if source.visibility != Visibility::Public
-            && source.org_id != org_id
-            && !from.may(Permissions::ADMIN_REPO)
-        {
+        let leaves = source.visibility != Visibility::Public && source.org_id != org_id;
+        if (leaves || source.has_hidden_paths()) && !from.may(Permissions::ADMIN_REPO) {
             return Err(PlatformError::Blocked(
-                "only an administrator can copy a private repository to another organization"
+                "only an administrator can copy a private repository to another organization, or \
+                 one with hidden folders"
                     .to_string(),
             ));
         }
+        let visibility = match source.has_hidden_paths() {
+            true => Visibility::Private,
+            false => source.visibility,
+        };
         let creator = cx.actor().to_string();
         let name = self.name.as_ref().unwrap_or(&source.name);
         validate_slug(name)?;
@@ -727,7 +736,7 @@ impl Run for ForkRepo {
                 org_id: &org_id,
                 name,
                 description: source.description.clone(),
-                visibility: source.visibility,
+                visibility,
                 default_branch: source.default_branch.clone(),
                 fork: Some(fork),
                 creator: &creator,

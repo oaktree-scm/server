@@ -50,6 +50,7 @@ impl PlatformService {
         }
         let failed = |reason: String| PlatformError::Unavailable(format!("{host}: {reason}"));
         let request = Outbound {
+            asked_by: host.clone(),
             url,
             method: if form.is_some() { "POST" } else { "GET" }.to_string(),
             headers,

@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::{Sender, channel};
 use tokio::time::timeout;
 
-const LONGEST_STALL: Duration = Duration::from_secs(60);
+const LONGEST_STALL: Duration = Duration::from_secs(3600);
 const WAITING_PARTS: usize = 1;
 pub const HELD_PARTS: usize = WAITING_PARTS + 2;
 pub const SEND_AT_ONCE: u64 = 4 << 20;

@@ -5,7 +5,7 @@ use crate::directory::{
 use crate::operation::{Changes, Cx, Page, Run, list_page};
 use crate::proposals::check_guard_list;
 use crate::{PlatformError, operation};
-use oaktree_auth::{
+use oaktree_auth::{AuthEngine, 
     IssuedToken, Narrowing, NewToken, Permissions, Subject, Ttl, active_account, random_id,
 };
 use oaktree_core::RepoPath;
@@ -587,13 +587,14 @@ operation! {
 impl Run for RemoveMember {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Member, PlatformError> {
         let org_id = cx.target().id.clone();
-        let member = drop_member(cx.tx, &org_id, &self.account)?;
+        let member = drop_member(cx.service.auth(), cx.tx, &org_id, &self.account)?;
         cx.emit("member.removed", json!({ "account": self.account }))?;
         Ok(member)
     }
 }
 
 pub fn drop_member(
+    auth: &AuthEngine,
     tx: &mut Transaction,
     org_id: &str,
     account: &str,
@@ -603,8 +604,9 @@ pub fn drop_member(
     check_owner_remains(tx, org_id, &member)?;
     for mut team in teams_of(tx, org_id, account)? {
         team.members.remove(account);
-        save_team(tx, org_id, &team, &BTreeSet::from([account.to_string()]))?;
+        save_team(auth, tx, org_id, &team, &BTreeSet::from([account.to_string()]))?;
     }
+    auth.revoke_all(tx, &membership_name(org_id, account))?;
     tx.delete(MEMBERS, &format!("{org_id}/{account}"))?;
     tx.delete(MEMBERSHIPS, &format!("{account}/{org_id}"))?;
     Ok(member)
@@ -623,7 +625,7 @@ impl Run for LeaveOrg {
         }
         let account = account_of(cx.permit.subject())?.to_string();
         let org_id = cx.target().id.clone();
-        let member = drop_member(cx.tx, &org_id, &account)?;
+        let member = drop_member(cx.service.auth(), cx.tx, &org_id, &account)?;
         cx.emit("member.left", json!({ "account": account }))?;
         Ok(member)
     }
@@ -728,7 +730,16 @@ impl Run for WithdrawInvitation {
     }
 }
 
+fn membership_name(org_id: &str, account: &str) -> String {
+    format!("member:{org_id}/{account}")
+}
+
+fn team_place_name(org_id: &str, team: &str, account: &str) -> String {
+    format!("team:{org_id}/{team}/{account}")
+}
+
 fn save_team(
+    auth: &AuthEngine,
     tx: &mut Transaction,
     org_id: &str,
     team: &Team,
@@ -737,6 +748,7 @@ fn save_team(
     let key = |account: &str| format!("{account}/{org_id}/{}", team.slug);
     for account in removed {
         tx.delete(TEAM_MEMBERSHIPS, &key(account))?;
+        auth.revoke_all(tx, &team_place_name(org_id, &team.slug, account))?;
     }
     for account in &team.members {
         tx.put(TEAM_MEMBERSHIPS, &key(account), &team.slug)?;
@@ -787,7 +799,7 @@ impl Run for SetTeam {
         };
         let removed = before.unwrap_or_default();
         let removed = removed.difference(&self.members).cloned().collect();
-        save_team(cx.tx, &org.id, &team, &removed)?;
+        save_team(cx.service.auth(), cx.tx, &org.id, &team, &removed)?;
         cx.emit("team.changed", json!({ "team": team.slug }))?;
         Ok(team)
     }
@@ -826,7 +838,7 @@ impl Run for DeleteTeam {
             members: BTreeSet::new(),
             ..team.clone()
         };
-        save_team(cx.tx, &org_id, &empty, &team.members)?;
+        save_team(cx.service.auth(), cx.tx, &org_id, &empty, &team.members)?;
         cx.tx.delete(TEAMS, &format!("{org_id}/{}", self.slug))?;
         cx.emit("team.deleted", json!({ "team": self.slug }))?;
         Ok(team)
@@ -942,23 +954,36 @@ impl Run for CreateFleetToken {
             slug: fleet.slug.clone(),
         };
         let auth = cx.service.auth();
+        let own = cx.permit.token();
+        let wanted = Narrowing {
+            org_id: Some(org_id.clone()),
+            repo_id: None,
+            permissions: Role::Write.permissions(),
+            write_paths: fleet.write_paths,
+        };
+        if !own.claims.limits.permissions.contains(wanted.permissions) {
+            return Err(PlatformError::Blocked(
+                "this token may do less than the fleet; start it with a token that may do as much"
+                    .to_string(),
+            ));
+        }
+        let mut revocable_by =
+            vec![format!("account:{account}"), membership_name(&org_id, &account)];
+        if sponsors {
+            revocable_by.push(team_place_name(&org_id, &fleet.team, &account));
+        }
         let lead = auth.issue(
             cx.tx,
-            None,
+            (!own.claims.ancestors.is_empty()).then_some(own),
             NewToken {
                 actor: subject.key(),
                 subject,
                 agent: None,
-                limits: Narrowing {
-                    org_id: Some(org_id),
-                    repo_id: None,
-                    permissions: Role::Write.permissions(),
-                    write_paths: fleet.write_paths,
-                },
+                limits: own.claims.limits.narrow(wanted)?,
                 via_installation: None,
                 bound_key_id: self.bound_key.as_ref().map(|key| key.key_id),
                 ttl: self.ttl_seconds,
-                revocable_by: vec![format!("account:{account}")],
+                revocable_by,
             },
             cx.now_ns,
         )?;

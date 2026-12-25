@@ -51,6 +51,66 @@ async fn stall(node: &Process, head: String, body: Arc<Vec<u8>>) -> Any<TlsStrea
     Ok(stream)
 }
 
+fn get(path: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n\r\n")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_nobody_reads_give_their_place_back() -> Any<()> {
+    let settings = "[limits]\nrequests = 24\nrequests_per_address = 1000\n\
+                    requests_per_caller = 1000\nstalled_seconds = 4\n";
+    let shape = Shape {
+        nodes: 1,
+        settings,
+        ..Shape::default()
+    };
+    let servers = Processes::start(Path::new(env!("CARGO_BIN_EXE_oak-server")), &shape).await?;
+    let node = &servers.nodes[0];
+    let ana = node.register("ana").await?;
+    work(&ana, &ana.client, "app").await?;
+    ana.ask("repo.update", json!({ "org": "ana", "repo": "app", "visibility": "public" })).await?;
+    let mut held = Vec::new();
+    for _ in 0..24 {
+        held.push(stall(node, get("/v1/repos/ana/app/raw/big.bin"), Arc::default()).await?);
+    }
+    let busy = async || -> Any<f64> { Ok(measures(node.metrics).await?["oak_requests_in_flight"]) };
+    assert!(busy().await? >= 20.0, "the answers were not held up");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while busy().await? > 0.0 {
+        assert!(Instant::now() < deadline, "stalled answers keep their places");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    work(&ana, &ana.client, "after").await?;
+    drop(held);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_address_cannot_take_every_place() -> Any<()> {
+    let settings = "trusted_proxies = [\"127.0.0.1\"]\n[limits]\nrequests = 40\nrequests_per_address = 10\n";
+    let shape = Shape {
+        nodes: 1,
+        settings,
+        ..Shape::default()
+    };
+    let servers = Processes::start(Path::new(env!("CARGO_BIN_EXE_oak-server")), &shape).await?;
+    let node = &servers.nodes[0];
+    let ana = node.register("ana").await?;
+    work(&ana, &ana.client, "app").await?;
+    ana.ask("repo.update", json!({ "org": "ana", "repo": "app", "visibility": "public" })).await?;
+    let mut held = Vec::new();
+    for _ in 0..60 {
+        let head = get("/v1/repos/ana/app/raw/big.bin")
+            .replacen("host", "x-forwarded-for: 203.0.113.9\r\nhost", 1);
+        held.push(stall(node, head, Arc::default()).await?);
+    }
+    let taken = measures(node.metrics).await?["oak_requests_in_flight"];
+    assert!((5.0..=10.0).contains(&taken), "{taken}");
+    work(&ana, &ana.client, "meanwhile").await?;
+    drop(held);
+    Ok(())
+}
+
 async fn work(who: &Person, client: &Client, repo: &str) -> Any<()> {
     who.ask("repo.create", json!({ "org": who.name, "name": repo })).await?;
     let content = noise(20_000_000);

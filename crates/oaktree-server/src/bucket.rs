@@ -11,6 +11,7 @@ use object_store::{
     BackoffConfig, Certificate, ClientOptions, ObjectMeta, ObjectStore, ObjectStoreExt, RetryConfig,
 };
 use std::collections::HashSet;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -321,7 +322,11 @@ impl Bucket {
         self.runtime.block_on(found.try_filter_map(|id| std::future::ready(Ok(id))).try_collect())
     }
 
-    pub fn drop_unlisted(&self, wanted: &HashSet<ObjectId>) -> Result<usize, StorageError> {
+    pub fn drop_unlisted(
+        &self,
+        wanted: &HashSet<ObjectId>,
+        still_ours: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<usize, StorageError> {
         let unwanted = self.all("objects").map_err(failed).try_filter_map(|meta| {
             let id = id_at(&meta.location)
                 .filter(|id| !wanted.contains(id) && is_older(&meta, YOUNG, now_ns()));
@@ -330,9 +335,17 @@ impl Bucket {
         let dropped = unwanted.map_ok(|id| async move {
             self.store.delete(&self.object(&id)).await.map(|()| 1).map_err(failed)
         });
-        self.runtime.block_on(
-            dropped.try_buffer_unordered(AT_ONCE).try_fold(0, |all, one| async move { Ok(all + one) }),
-        )
+        self.runtime.block_on(async {
+            let mut dropped = pin!(dropped.try_buffer_unordered(AT_ONCE));
+            let mut all = 0;
+            while let Some(one) = dropped.try_next().await? {
+                all += one;
+                if all % AT_ONCE == 0 {
+                    tokio::task::block_in_place(&mut *still_ours)?;
+                }
+            }
+            Ok(all)
+        })
     }
 }
 

@@ -6,6 +6,7 @@ use url::{Host, Url};
 pub const LARGEST_RESPONSE: usize = 1024 * 1024;
 
 pub struct Outbound {
+    pub asked_by: String,
     pub url: Url,
     pub method: String,
     pub headers: Vec<(String, String)>,

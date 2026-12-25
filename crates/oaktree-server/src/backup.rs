@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const UNFINISHED: &str = "unfinished";
+const DROP_AT_ONCE: usize = 10_000;
 const PAGE: usize = 1000;
 const LARGEST_PIECE: usize = 1 << 20;
 const PIECE_ENDS_IN: u8 = 0;
@@ -62,11 +64,20 @@ pub trait Vault: Send + Sync {
         ids: &[ObjectId],
         each: &mut dyn FnMut(&[RawCasWireFrame]) -> Result<(), StorageError>,
     ) -> Result<(), StorageError>;
-    fn points(&self) -> Result<Vec<String>, StorageError>;
+    fn notes(&self) -> Result<Vec<String>, StorageError>;
+    fn points(&self) -> Result<Vec<String>, StorageError> {
+        let mut names = self.notes()?;
+        names.retain(|name| taken_at(name).is_some());
+        Ok(names)
+    }
     fn read_point(&self, name: &str) -> Result<Vec<u8>, StorageError>;
     fn write_point(&self, name: &str, bytes: Vec<u8>) -> Result<(), StorageError>;
     fn drop_point(&self, name: &str) -> Result<(), StorageError>;
-    fn drop_all_but(&self, wanted: &HashSet<ObjectId>) -> Result<usize, StorageError>;
+    fn drop_all_but(
+        &self,
+        wanted: &HashSet<ObjectId>,
+        still_ours: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<usize, StorageError>;
 }
 
 struct Folder {
@@ -107,7 +118,7 @@ impl Vault for Folder {
         Ok(())
     }
 
-    fn points(&self) -> Result<Vec<String>, StorageError> {
+    fn notes(&self) -> Result<Vec<String>, StorageError> {
         let mut names = Vec::new();
         for entry in std::fs::read_dir(self.dir.join("points"))? {
             let name = entry?.file_name().to_string_lossy().into_owned();
@@ -129,9 +140,20 @@ impl Vault for Folder {
         Ok(std::fs::remove_file(self.point(name))?)
     }
 
-    fn drop_all_but(&self, wanted: &HashSet<ObjectId>) -> Result<usize, StorageError> {
-        let unwanted = self.cas.ids().into_iter().filter(|id| !wanted.contains(id)).collect();
-        Ok(self.cas.collect(&unwanted, Duration::ZERO)?.removed)
+    fn drop_all_but(
+        &self,
+        wanted: &HashSet<ObjectId>,
+        still_ours: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<usize, StorageError> {
+        let unwanted: Vec<ObjectId> =
+            self.cas.ids().into_iter().filter(|id| !wanted.contains(id)).collect();
+        let mut removed = 0;
+        for part in unwanted.chunks(DROP_AT_ONCE) {
+            still_ours()?;
+            let part = part.iter().copied().collect();
+            removed += self.cas.collect(&part, Duration::ZERO)?.removed;
+        }
+        Ok(removed)
     }
 }
 
@@ -152,8 +174,8 @@ impl Vault for Bucket {
         ObjectSource::fetch(self, ids, each)
     }
 
-    fn points(&self) -> Result<Vec<String>, StorageError> {
-        self.notes()
+    fn notes(&self) -> Result<Vec<String>, StorageError> {
+        Self::notes(self)
     }
 
     fn read_point(&self, name: &str) -> Result<Vec<u8>, StorageError> {
@@ -168,8 +190,12 @@ impl Vault for Bucket {
         self.drop_note(name)
     }
 
-    fn drop_all_but(&self, wanted: &HashSet<ObjectId>) -> Result<usize, StorageError> {
-        self.drop_unlisted(wanted)
+    fn drop_all_but(
+        &self,
+        wanted: &HashSet<ObjectId>,
+        still_ours: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<usize, StorageError> {
+        self.drop_unlisted(wanted, still_ours)
     }
 }
 
@@ -213,7 +239,7 @@ impl Turn {
         })
     }
 
-    pub fn hold(&mut self) -> Result<(), ServerError> {
+    pub fn hold(&mut self) -> Result<(), StorageError> {
         if self.renewed.is_some_and(|at| at.elapsed() < RENEW_EVERY) {
             return Ok(());
         }
@@ -259,6 +285,10 @@ enum Doubts {
 }
 
 fn doubts(vault: &dyn Vault, root: &RootKey) -> Result<Doubts, StorageError> {
+    let notes = vault.notes()?;
+    if notes.iter().any(|name| name == UNFINISHED) {
+        return Ok(Doubts::Everything);
+    }
     let Some(last) = vault.points()?.pop() else {
         return Ok(Doubts::Everything);
     };
@@ -277,6 +307,7 @@ struct Saver<'a> {
     vault: &'a dyn Vault,
     cas: &'a SegmentCas,
     saved: Saved,
+    is_marked: bool,
 }
 
 impl Saver<'_> {
@@ -319,7 +350,11 @@ impl Saver<'_> {
             self.copy(wanted)?;
             return Ok(piece.id);
         }
-        self.copy(wanted)?;
+        self.copy(wanted.clone())?;
+        if !self.is_marked && wanted.iter().any(|id| self.saved.missing.contains(id)) {
+            self.vault.write_point(UNFINISHED, Vec::new())?;
+            self.is_marked = true;
+        }
         self.vault.keep(std::slice::from_ref(&piece))?;
         self.saved.new_pieces += 1;
         Ok(piece.id)
@@ -350,6 +385,7 @@ pub fn take_backup(
         vault,
         cas: service.cas(),
         saved: Saved::default(),
+        is_marked: vault.notes()?.iter().any(|name| name == UNFINISHED),
     };
     let mut parts: Vec<Part> = (0..view.parts()).map(|_| Part::default()).collect();
     while parts.iter().any(|part| !part.is_over) {
@@ -375,7 +411,7 @@ pub fn take_backup(
         }
     }
     drop(view);
-    let saved = saver.saved;
+    let (saved, is_marked) = (saver.saved, saver.is_marked);
     let point = Point {
         format: FORMAT,
         taken_at,
@@ -391,6 +427,9 @@ pub fn take_backup(
     };
     let name = taken_at.format(NAME).to_string();
     vault.write_point(&name, serde_json::to_vec(&sealed).map_err(StorageError::from)?)?;
+    if is_marked {
+        vault.drop_point(UNFINISHED)?;
+    }
     Ok((name, saved))
 }
 
@@ -467,7 +506,7 @@ pub fn prune_backups(
     for name in &over {
         vault.drop_point(name)?;
     }
-    vault.drop_all_but(&wanted)?;
+    vault.drop_all_but(&wanted, &mut || turn.hold())?;
     Ok(over.len())
 }
 

@@ -22,6 +22,7 @@ pub mod raw_files;
 pub mod routes;
 pub mod seats;
 pub mod sso_page;
+pub mod stalls;
 pub mod streams;
 pub mod tls;
 pub mod traces;

@@ -169,6 +169,7 @@ async fn send_all(outside: Outside, url: Url, mut waiting: mpsc::Receiver<Span>)
     let mut spans = Vec::with_capacity(SENT_AT_ONCE);
     while waiting.recv_many(&mut spans, SENT_AT_ONCE).await > 0 {
         let request = Outbound {
+            asked_by: "traces".to_string(),
             url: url.clone(),
             method: "POST".to_string(),
             headers: vec![("content-type".to_string(), "application/json".to_string())],

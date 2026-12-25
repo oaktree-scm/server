@@ -533,6 +533,7 @@ impl CacheNode {
             each: Seats::new(limits.connections_per_address),
             idle: Duration::from_secs(limits.idle_seconds),
             drain: Duration::from_secs(limits.drain_seconds),
+            stalled: Duration::from_secs(limits.stalled_seconds),
             draining,
         };
         let cache = Arc::new(Cache {

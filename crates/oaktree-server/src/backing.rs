@@ -174,7 +174,10 @@ impl Backing {
             None => None,
         };
         match (&bucket, &cluster) {
-            (Some(bucket), _) => {
+            (Some(bucket), cluster) => {
+                if let Some(cluster) = cluster {
+                    cluster.leave_objects_to_a_bucket();
+                }
                 cas.copy_to(Arc::clone(bucket) as Arc<dyn Copies>);
                 cas.upstream().install(Arc::clone(bucket) as _);
             }

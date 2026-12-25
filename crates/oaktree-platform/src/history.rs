@@ -48,7 +48,7 @@ impl Run for ShowHistory {
         let limit = self.limit.map_or(MOST_CHANGES, |n| (n as usize).clamp(1, MOST_CHANGES));
         let mut landed = Vec::new();
         for id in &self.have {
-            if let Some(landed_id) = landed_as(cx.tx, &repo_id, &self.revision, id)? {
+            if let Some(landed_id) = landed_as(engine, cx.tx, &repo_id, (&self.revision, head), id)? {
                 landed.push(LandedChangeset {
                     submitted_id: *id,
                     landed_id,
