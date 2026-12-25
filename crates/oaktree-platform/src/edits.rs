@@ -307,6 +307,11 @@ impl CommitFiles {
                 }
                 FileEdit::Move { from, to } | FileEdit::Copy { from, to } => {
                     let (blob_id, mode, size) = current(&mutations, from)?;
+                    if current(&mutations, to).is_ok() {
+                        return Err(PlatformError::Conflict(format!(
+                            "'{to}' already exists; delete it first"
+                        )));
+                    }
                     mutations.insert(
                         to.clone(),
                         FileMutation::Copy {

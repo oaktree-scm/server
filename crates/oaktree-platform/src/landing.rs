@@ -16,8 +16,8 @@ use crate::reviews::{
 };
 use crate::{PlatformError, PlatformService, operation};
 use oaktree_auth::{
-    AuthError, Caller, Identity, Land, Permissions, Permit, RepoName, RepoRef,
-    SecretPushScanner, Subject, audit_permit, load_account,
+    AuthError, Caller, Identity, Land, Permissions, Permit, RepoName, RepoRef, Subject,
+    audit_permit, find_secrets, load_account,
 };
 use oaktree_core::{Changeset, RepoPath};
 use oaktree_crypto::{ObjectId};
@@ -608,19 +608,20 @@ impl Gate<'_> {
                 let Some((blob_id, _, _)) = mutation.file_entry() else {
                     continue;
                 };
-                if !scanned.insert(blob_id) {
+                let examples = &self.repo.policy.example_secrets;
+                let may_be_made_up = examples.iter().any(|example| path.matches_prefix(example));
+                if !scanned.insert((blob_id, may_be_made_up)) {
                     continue;
                 }
                 let content = self.service.cas().get_blob_bytes(&blob_id)?;
                 let auth = self.service.auth();
-                let findings = SecretPushScanner::scan(auth, path.as_str(), &content);
-                let Some(first) = findings.first() else {
+                let mut found = find_secrets(auth, &content);
+                found.retain(|secret| secret.live_token_id.is_some() || !may_be_made_up);
+                let Some(first) = found.first() else {
                     continue;
                 };
-                let live: Vec<&str> = findings
-                    .iter()
-                    .filter_map(|finding| finding.live_token_id.as_deref())
-                    .collect();
+                let live: Vec<&str> =
+                    found.iter().filter_map(|secret| secret.live_token_id.as_deref()).collect();
                 if !self.landing.dry_run && !live.is_empty() {
                     self.service.catalog().transact(|tx| -> Result<(), PlatformError> {
                         for token_id in &live {
@@ -629,9 +630,15 @@ impl Gate<'_> {
                         Ok(())
                     })?;
                 }
+                let advice = if live.is_empty() {
+                    "take it out and replace it where it is used; for made-up keys, an administrator \
+                     can allow the path with 'oak repo set-policy --example-secrets <path>'"
+                } else {
+                    "it no longer works; take it out and sign in again"
+                };
                 return Err(AuthError::SecretLeakBlocked(format!(
-                    "{} in {}:{}",
-                    first.kind, first.path, first.line_number
+                    "line {} of {path} holds {}: {advice}",
+                    first.line, first.kind
                 ))
                 .into());
             }

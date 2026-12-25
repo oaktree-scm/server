@@ -442,3 +442,41 @@ fn an_organizations_webhook_hears_what_happens_to_the_organization() -> TestResu
     assert_eq!(kind_of(gone), Some(ErrorKind::NotFound));
     Ok(())
 }
+
+#[test]
+fn a_slow_deployment_goes_back_and_a_person_can_go_back_too() -> TestResult {
+    let shop = shop()?;
+    let Shop { world, ana, .. } = &shop;
+    let set = |rules: Value| world.call(ana, "environment.set", at(json!({ "name": "live", "rules": rules })));
+    set(json!({ "waves": [100] }))?;
+    let one = shop.landed(None, "one")?;
+    let two = shop.landed(Some(&one), "two")?;
+    let slot = at(json!({ "environment": "live", "revision": one, "slot": "a" }));
+    assert_eq!(kind_of(world.call(ana, "deployment.start", slot)), Some(ErrorKind::Invalid));
+    let metrics = |number: &Value, samples: u64, p99_ms: f64| {
+        let input = json!({ "number": number, "samples": samples, "error_rate": 0.0, "p99_ms": p99_ms });
+        world.call(ana, "deployment.report_metrics", at(input))
+    };
+    let first = shop.deploy(&one)?["number"].clone();
+    assert_eq!(kind_of(metrics(&first, 10, 5.0)), Some(ErrorKind::Conflict), "there is no goal");
+    assert_eq!(shop.report(&first, 100, None)?["state"], "live");
+    let second = shop.deploy(&two)?["number"].clone();
+    assert_eq!(shop.report(&second, 100, None)?["state"], "live");
+
+    let back = world.call(ana, "deployment.roll_back", at(json!({ "number": first })))?;
+    assert_eq!((&back["change"], &back["restores"]), (&json!(one), &first));
+    assert_eq!(shop.report(&back["number"], 100, None)?["state"], "live");
+    assert_eq!(shop.shown(&second)?["state"], "superseded");
+
+    let goals = json!({ "max_error_rate": 0.01, "max_p99_ms": 200.0, "min_samples": 100 });
+    set(json!({ "waves": [50, 100], "goals": goals }))?;
+    let third = shop.deploy(&two)?["number"].clone();
+    shop.report(&third, 50, None)?;
+    assert_eq!(metrics(&third, 99, 900.0)?["state"], "watching", "too few to judge");
+    let slow = metrics(&third, 1, 900.0)?;
+    assert_eq!(slow["state"], "rolled_back");
+    assert!(slow.to_string().contains("slow requests took 900 ms"), "{slow}");
+    let restoring = shop.shown(&slow["by"])?;
+    assert_eq!(restoring["change"], json!(one));
+    Ok(())
+}

@@ -426,3 +426,50 @@ async fn a_real_authority_gives_a_certificate_and_renews_it() -> Any<()> {
     node.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_is_shared_only_by_those_who_can_read_it() -> Any<()> {
+    let server = Server::start().await?;
+    let (ana, ben) = (server.person("ana").await?, server.person("ben").await?);
+    let guest = server.visitor(Transport::Http2)?;
+    let mut both = Vec::new();
+    for person in [&ana, &ben] {
+        for name in ["app", "copy"] {
+            person.ask("repo.create", json!({ "org": person.name, "name": name })).await?;
+        }
+        let limits = json!({ "org": person.name, "permissions": ["repo.read", "artifact.read", "artifact.write"] });
+        let made = person.ask("token.create", json!({ "limits": limits, "loose": true })).await?;
+        let mut sign_in = Call::get("/v2/token");
+        let basic = STANDARD.encode(format!("{}:{}", person.name, made["token"].as_str().ok_or("no token")?));
+        sign_in.headers.push(("authorization", format!("Basic {basic}")));
+        let answer: Value = serde_json::from_slice(&guest.send(sign_in).await?.read(1 << 20).await?)?;
+        both.push(answer["token"].as_str().ok_or("no token")?.to_string());
+    }
+    let docker = |who: usize| Docker { client: &guest, token: both[who].clone() };
+    let (hers, his) = (docker(0), docker(1));
+    let bytes = "application/octet-stream";
+    let layer = b"a layer only ana has".to_vec();
+    let digest = format!("sha256:{}", sha256_hex(&layer));
+    let once = format!("/v2/ana/app/web/blobs/uploads/?digest={digest}");
+    assert_eq!(hers.send(Method::POST, &once, bytes, layer.clone()).await?.status.as_u16(), 201);
+
+    let mount = |org: &str| format!("/v2/{org}/copy/web/blobs/uploads/?mount={digest}&from=ana/app/web");
+    let shared = hers.send(Method::POST, &mount("ana"), bytes, "").await?;
+    assert_eq!(shared.status.as_u16(), 201);
+    let copy = format!("/v2/ana/copy/web/blobs/{digest}");
+    assert_eq!(hers.send(Method::GET, &copy, bytes, "").await?.read(1 << 20).await?, layer);
+    let refused = his.send(Method::POST, &mount("ben"), bytes, "").await?;
+    assert_eq!(refused.status.as_u16(), 202, "he has to send what he can't read");
+    let stolen = his.send(Method::GET, &format!("/v2/ben/copy/web/blobs/{digest}"), bytes, "").await;
+    assert_eq!(status(stolen), Some(404));
+
+    let place = refused.headers["location"].to_str()?.to_string();
+    his.send(Method::PATCH, &place, bytes, "half").await?;
+    let far = his.send(Method::GET, &place, bytes, "").await?;
+    assert_eq!(far.headers["range"], "0-3");
+    assert_eq!(status(hers.send(Method::GET, &place, bytes, "").await), Some(404));
+    assert_eq!(his.send(Method::DELETE, &place, bytes, "").await?.status.as_u16(), 204);
+    assert_eq!(status(his.send(Method::PATCH, &place, bytes, "rest").await), Some(404));
+    server.node.stop().await;
+    Ok(())
+}

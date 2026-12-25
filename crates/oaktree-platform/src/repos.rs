@@ -100,6 +100,8 @@ pub struct RepoPolicy {
     pub path_approvals: Vec<PathApproval>,
     #[schemars(description = "Run pipelines on outside changes without a member approving first")]
     pub run_outside_changes: bool,
+    #[schemars(description = "Paths that may hold made-up keys, such as test data")]
+    pub example_secrets: Vec<RepoPath>,
 }
 
 impl Default for RepoPolicy {
@@ -120,6 +122,7 @@ impl Default for RepoPolicy {
             fenced_paths: Vec::new(),
             path_approvals: Vec::new(),
             run_outside_changes: false,
+            example_secrets: Vec::new(),
         }
     }
 }
@@ -594,20 +597,20 @@ impl Run for TransferRepo {
         let to = cx.permit_for::<AdminOrg, OrgRef>(OrgName(&self.to_org))?;
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
-        let names_team = |rule: &PathRule| {
-            [&rule.readers, &rule.writers]
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|name| name.starts_with("team:"))
-        };
-        if let Some(rule) = repo.path_rules.iter().find(|rule| names_team(rule)) {
+        let limits = repo.path_rules.iter().flat_map(|rule| {
+            let names = [&rule.readers, &rule.writers].into_iter().flatten().flatten();
+            names.map(|name| (&rule.path, name))
+        });
+        let approvals = repo.policy.path_approvals.iter();
+        let approvals =
+            approvals.flat_map(|rule| rule.approvers.iter().map(|name| (&rule.path, name)));
+        if let Some((path, _)) = limits.chain(approvals).find(|(_, name)| name.starts_with("team:")) {
             return Err(PlatformError::Conflict(format!(
-                "the rule for '{}' names a team that the new organization doesn't have; \
-                 change it first",
-                rule.path
+                "the rule for '{path}' names a team that the new organization doesn't have; \
+                 change it first"
             )));
         }
+        cx.service.check_room_for_repo(&require_org(cx.tx, &to.target().id)?)?;
         claim_repo_name(cx.tx, &to.target().id, &repo.name, &repo.id)?;
         forward_repo_name(cx.tx, &repo.org_id, &repo.name, &repo.id)?;
         cx.tx.delete(ORG_REPOS, &format!("{}/{}", repo.org_id, repo.id))?;

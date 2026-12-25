@@ -11,15 +11,20 @@ pub struct TestRunner {
 }
 
 pub fn runner(world: &World, owner: &Person, name: &str, accepts_untrusted: bool) -> Any<TestRunner> {
+    let more = json!({ "org": "acme", "accepts_untrusted": accepts_untrusted });
+    set_up(world, owner, "runner.set", name, more)
+}
+
+pub fn hosted(world: &World, operator: &Person, name: &str) -> Any<TestRunner> {
+    set_up(world, operator, "hosted_runner.set", name, json!({ "accepts_untrusted": true }))
+}
+
+fn set_up(world: &World, owner: &Person, how: &str, name: &str, more: Value) -> Any<TestRunner> {
     let key = HybridKeypair::generate()?;
-    let runner = world.call(
-        owner,
-        "runner.set",
-        json!({
-            "org": "acme", "name": name, "public_key": key.public_key(),
-            "accepts_untrusted": accepts_untrusted,
-        }),
-    )?;
+    let mut input = more;
+    input["name"] = json!(name);
+    input["public_key"] = json!(key.public_key());
+    let runner = world.call(owner, how, input)?;
     let id = runner["id"].as_str().unwrap_or_default();
     let proof = KeyProof::sign(RUNNER_SIGN_IN, id, &key, world.now())?;
     let mut input = Map::new();

@@ -206,21 +206,21 @@ impl Run for ListTree {
             }
         };
         let mut items = Vec::new();
-        for (name, entry) in stager.directory(&tree)?.entries {
+        for (name, entry) in &stager.directory(&tree)?.entries {
             let full = match &self.path {
                 Some(path) => RepoPath::new(format!("{path}/{name}"))?,
-                None => RepoPath::new(&name)?,
+                None => RepoPath::new(name)?,
             };
             if !cx.permit.can_read(&full) {
                 continue;
             }
             items.push(match entry {
                 DirEntry::Subdir { tree_id } => TreeItem::Directory {
-                    name,
-                    tree: tree_id,
+                    name: name.clone(),
+                    tree: *tree_id,
                 },
                 DirEntry::File(file) => TreeItem::File {
-                    name,
+                    name: name.clone(),
                     blob: file.blob_id,
                     mode: file.mode,
                     size: file.size,
