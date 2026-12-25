@@ -6,7 +6,8 @@ use oaktree_testing::Any;
 use oaktree_testing::disk::{Dice, Disk, seed};
 use oaktree_workspace::{Act, CommitOptions, Workspace, WorkspaceConfig, WorkspaceError};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -402,6 +403,68 @@ fn survive(seed: u64, is_virtual: bool) -> Any<()> {
 #[test]
 fn a_workspace_survives_kills_and_power_cuts_during_any_command() -> Any<()> {
     survive(seed(), false)
+}
+
+#[test]
+fn a_full_or_failing_disk_costs_a_virtual_checkout_nothing_it_had() -> Any<()> {
+    let (disk, elsewhere) = (Disk::new()?, tempfile::tempdir()?);
+    let root = elsewhere.path().join("work");
+    let far = SegmentCas::open(elsewhere.path().join("far"), SegmentCasConfig::default())?;
+    let mut place = Place::new(root.clone(), disk.path(), Some(Arc::new(Far(far))))?;
+    disk.sync_everything();
+    let names = ["d/changed", "d/moved", "d/removed", "d/cut"];
+    let committed: Files = names.iter().map(|name| (name.to_string(), b"committed\n".to_vec())).collect();
+    write_all(&root, &committed)?;
+    for step in [Step::Commit, Step::Land, Step::Branch("next".to_string())] {
+        drop(take(&place, &step, &Files::new(), 0)?);
+    }
+    let own = files_in(&oaktree_mount::own_files(&Place::kept(&root).join("view")))?;
+    assert!(own.is_empty(), "what landed is still kept here: {own:?}");
+    fs::write(root.join("own"), "own\n")?;
+    let before = files_in(&root)?;
+    let append = |name: &str| -> io::Result<()> {
+        let mut file = File::options().append(true).open(root.join(name))?;
+        file.write_all(b"more\n")?;
+        file.sync_all()
+    };
+    let kind = |done: io::Result<()>| done.map_err(|error| error.kind());
+
+    disk.set_full(true);
+    let full = Err(ErrorKind::StorageFull);
+    assert_eq!(kind(append("d/changed")), full);
+    assert_eq!(kind(append("own")), full);
+    assert_eq!(kind(fs::write(root.join("d/new"), "new\n")), full);
+    assert_eq!(kind(fs::create_dir(root.join("folder"))), full);
+    assert_eq!(kind(fs::rename(root.join("d/moved"), root.join("d/there"))), full);
+    assert_eq!(kind(fs::remove_file(root.join("d/removed"))), full);
+    assert_eq!(kind(File::options().write(true).open(root.join("d/cut")).and_then(|file| file.set_len(3))), full);
+    assert_eq!(rustix::fs::statvfs(&root)?.f_bavail, 0);
+    assert_eq!(files_in(&root)?, before);
+    place.stop();
+    disk.set_full(false);
+    place.start()?;
+    assert_eq!(files_in(&root)?, before);
+
+    append("own")?;
+    disk.fail_syncs(1);
+    assert!(append("own").is_err(), "a sync that failed was called done");
+    append("d/changed")?;
+    fs::rename(root.join("d/moved"), root.join("d/there"))?;
+    disk.fail_syncs(100);
+    assert!(File::open(root.join("d"))?.sync_all().is_err(), "a sync that failed was called done");
+    disk.fail_syncs(0);
+    fs::remove_file(root.join("d/removed"))?;
+    disk.fail_syncs(1);
+    File::open(root.join("d"))?.sync_all()?;
+    disk.cut_power();
+    place.stop();
+    disk.power_on(&mut Dice::new(seed()));
+    place.start()?;
+    let after = files_in(&root)?;
+    assert_eq!(after.keys().collect::<Vec<_>>(), ["d/changed", "d/cut", "d/there", "own"]);
+    assert_eq!(after["d/changed"], b"committed\nmore\n");
+    place.stop();
+    Ok(())
 }
 
 #[test]
