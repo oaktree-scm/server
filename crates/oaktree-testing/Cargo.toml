@@ -13,12 +13,12 @@ axum = { workspace = true, features = ["form"] }
 chrono = { workspace = true }
 http = { workspace = true }
 tokio = { workspace = true }
-oaktree-client = { path = "../oaktree-client" }
-oaktree-cluster = { path = "../oaktree-cluster" }
-oaktree-core = { path = "../oaktree-core" }
-oaktree-crypto = { path = "../oaktree-crypto" }
+oaktree-client = { workspace = true }
+oaktree-cluster = { workspace = true }
+oaktree-core = { workspace = true }
+oaktree-crypto = { workspace = true }
 oaktree-server = { path = "../oaktree-server" }
-oaktree-storage = { path = "../oaktree-storage" }
+oaktree-storage = { workspace = true }
 fuser = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -28,7 +28,7 @@ rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }
 
 [dev-dependencies]
-oaktree-api = { path = "../oaktree-api" }
-oaktree-merge = { path = "../oaktree-merge" }
-oaktree-mount = { path = "../oaktree-mount" }
-oaktree-workspace = { path = "../oaktree-workspace" }
+oaktree-api = { workspace = true }
+oaktree-merge = { workspace = true }
+oaktree-mount = { workspace = true }
+oaktree-workspace = { workspace = true }

@@ -1,0 +1,90 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/oaktree-platform",
+    "crates/oaktree-server",
+    "crates/oaktree-testing",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+rust_2024_compatibility = { level = "deny", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+oaktree-api = { git = "https://github.com/oaktree-scm/api", tag = "v0.1.0" }
+oaktree-auth = { git = "https://github.com/oaktree-scm/iam", tag = "v0.1.0" }
+oaktree-client = { git = "https://github.com/oaktree-scm/client", tag = "v0.1.0" }
+oaktree-cluster = { git = "https://github.com/oaktree-scm/storage", tag = "v0.1.0" }
+oaktree-core = { git = "https://github.com/oaktree-scm/core", tag = "v0.1.0" }
+oaktree-crypto = { git = "https://github.com/oaktree-scm/core", tag = "v0.1.0" }
+oaktree-derive = { git = "https://github.com/oaktree-scm/engine", tag = "v0.1.0" }
+oaktree-dial = { git = "https://github.com/oaktree-scm/core", tag = "v0.1.0" }
+oaktree-guard = { git = "https://github.com/oaktree-scm/guard", tag = "v0.1.0" }
+oaktree-iam = { git = "https://github.com/oaktree-scm/iam", tag = "v0.1.0" }
+oaktree-merge = { git = "https://github.com/oaktree-scm/engine", tag = "v0.1.0" }
+oaktree-mount = { git = "https://github.com/oaktree-scm/engine", tag = "v0.1.0" }
+oaktree-protocol = { git = "https://github.com/oaktree-scm/api", tag = "v0.1.0" }
+oaktree-storage = { git = "https://github.com/oaktree-scm/storage", tag = "v0.1.0" }
+oaktree-workspace = { git = "https://github.com/oaktree-scm/client", tag = "v0.1.0" }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "matched-path", "original-uri", "query", "tokio"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+fuser = "0.23.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
+globset = "0.4.22"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+hex = "0.4.3"
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["full"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "http1", "http2", "client", "client-legacy"] }
+instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs", "rcgen"] }
+object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rustix = { version = "1.1.7", features = ["fs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-pki-types = { version = "1.16.0", features = ["alloc"] }
+schemars = { version = "1.2.3", features = ["smallvec1"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.157"
+smallvec = { version = "1.16.7", features = ["serde"] }
+tempfile = "3"
+thiserror = "2.0.24"
+tokio = { version = "1.49.0", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "display", "std"] }
+tower = { version = "0.5.3", features = ["limit", "timeout", "util"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+url = { version = "2.5.9", features = ["serde"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+overflow-checks = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

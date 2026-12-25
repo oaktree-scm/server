@@ -1,0 +1,6 @@
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = "test(killing_and_freezing_nodes_loses_nothing_that_was_accepted)"
+threads-required = "num-test-threads"
