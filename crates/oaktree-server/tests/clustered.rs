@@ -10,7 +10,7 @@ use oaktree_testing::together::{at, clustered, founded, join, settle};
 use oaktree_testing::{Any, Bench, Person, Server};
 use serde_json::{Value, json};
 use oaktree_crypto::ObjectId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -173,23 +173,27 @@ async fn contents_live_in_a_bucket_and_unused_ones_are_removed_carefully() -> An
     let stray = RawCasWireFrame::plain(ObjectKind::Chunk, b"stray".to_vec());
     let frames = vec![stray.clone()];
     tokio::task::spawn_blocking(move || bucket.keep(&frames)).await??;
-    let before = fake.keys("oak/objects/").len();
     assert_eq!(tidy(&server, false, now_ns()).await?.trashed, 0, "new objects are left alone");
+    let mut old: BTreeSet<String> = fake.keys("oak/objects/").into_iter().collect();
     fake.age(DAY * 2);
     assert_eq!(tidy(&server, false, now_ns()).await?.trashed, 1);
-    assert_eq!(fake.keys("oak/trash/").len(), 1);
+    let trash = fake.keys("oak/trash/");
+    assert_eq!(trash.len(), 1);
+    let stray = trash[0].replace("oak/trash/", "oak/objects/");
+    assert!(old.remove(&stray));
 
-    assert_eq!(tidy(&server, true, now_ns()).await?.trashed, before - 1);
+    assert_eq!(tidy(&server, true, now_ns()).await?.trashed, old.len());
     let (dir, config) = server.stop().await;
     std::fs::remove_dir_all(config.data_dir.join("objects"))?;
     let server = Server::open_in(dir, config).await?;
     let ana = at(&server, &ana)?;
     assert_eq!(read(&ana, "a.txt").await?, "one\n", "a wrongly removed object is still found");
     let restored = tidy(&server, false, now_ns()).await?;
-    assert_eq!((restored.restored, restored.purged), (before - 1, 0));
+    assert_eq!((restored.restored, restored.purged), (old.len(), 0));
     fake.age(DAY * 8);
     assert_eq!(tidy(&server, false, now_ns()).await?.purged, 1);
-    assert_eq!((fake.keys("oak/trash/").len(), fake.keys("oak/objects/").len()), (0, before - 1));
+    let left: BTreeSet<String> = fake.keys("oak/objects/").into_iter().collect();
+    assert!(fake.keys("oak/trash/").is_empty() && old.is_subset(&left) && !left.contains(&stray));
     server.stop().await;
     Ok(())
 }
