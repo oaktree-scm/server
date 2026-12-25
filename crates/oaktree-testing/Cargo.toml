@@ -28,5 +28,7 @@ rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+oaktree-api = { path = "../oaktree-api" }
+oaktree-merge = { path = "../oaktree-merge" }
 oaktree-mount = { path = "../oaktree-mount" }
 oaktree-workspace = { path = "../oaktree-workspace" }

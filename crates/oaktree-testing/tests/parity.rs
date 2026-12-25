@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::fs;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +44,48 @@ fn read_all(folder: &Path, into: &mut String) -> Any<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    manifest_path: PathBuf,
+}
+
+fn crates_in(folder: &Path) -> Any<BTreeMap<String, PathBuf>> {
+    let mut found = BTreeMap::new();
+    for repo in fs::read_dir(folder)? {
+        let crates = repo?.path().join("crates");
+        if crates.is_dir() {
+            for one in fs::read_dir(crates)? {
+                let one = one?;
+                found.insert(one.file_name().to_string_lossy().into_owned(), one.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn crates() -> Any<BTreeMap<String, PathBuf>> {
+    if let Some(folder) = std::env::var_os("OAK_CHECKOUTS") {
+        return crates_in(Path::new(&folder));
+    }
+    let told = Command::new(env!("CARGO"))
+        .args(["metadata", "--locked", "--format-version", "1"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()?;
+    if !told.status.success() {
+        return Err(String::from_utf8_lossy(&told.stderr).into());
+    }
+    let all: Metadata = serde_json::from_slice(&told.stdout)?;
+    let ours = all.packages.into_iter().filter(|package| package.name.starts_with("oaktree-"));
+    let folder = |file: PathBuf| file.parent().map(Path::to_path_buf).unwrap_or_default();
+    Ok(ours.map(|package| (package.name, folder(package.manifest_path))).collect())
+}
+
 struct Source {
     path: PathBuf,
     text: String,
@@ -53,7 +96,7 @@ fn shipped(folder: &Path, into: &mut Vec<Source>) -> Any<()> {
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if path.is_dir() {
-            if !["target", "tests", "oaktree-testing", "oaktree-bench"].contains(&name.as_str()) {
+            if !["target", "tests"].contains(&name.as_str()) {
                 shipped(&path, into)?;
             }
         } else if name.ends_with(".rs") {
@@ -85,8 +128,8 @@ fn is_a_test(source: &str, name: &str) -> bool {
 }
 
 fn check(list: &str) -> Any<()> {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let parity: Parity = serde_json::from_str(&fs::read_to_string(crates.join("..").join(list))?)?;
+    let (crates, root) = (crates()?, Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let parity: Parity = serde_json::from_str(&fs::read_to_string(root.join(list))?)?;
     assert!(!parity.source.is_empty() && !parity.about.is_empty() && !parity.rows.is_empty());
     let mut wrong = Vec::new();
     for row in &parity.rows {
@@ -102,7 +145,8 @@ fn check(list: &str) -> Any<()> {
         for test in &row.tests {
             let (package, name) = test.split_once("::").ok_or("name a package and a test")?;
             let mut source = String::new();
-            read_all(&crates.join(package), &mut source)?;
+            let folder = crates.get(package).ok_or_else(|| format!("there is no {package}"))?;
+            read_all(folder, &mut source)?;
             if !is_a_test(&source, name) {
                 wrong.push(test.clone());
             }
@@ -160,7 +204,11 @@ fn is_called(before: &str, name: &str, after: &str) -> bool {
 #[test]
 fn nothing_public_is_used_by_tests_alone() -> Any<()> {
     let mut sources = Vec::new();
-    shipped(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."), &mut sources)?;
+    for (name, folder) in crates()? {
+        if !["oaktree-testing", "oaktree-bench"].contains(&name.as_str()) {
+            shipped(&folder, &mut sources)?;
+        }
+    }
     for source in &mut sources {
         source.text = without_imports(&source.text);
     }
