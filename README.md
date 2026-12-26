@@ -19,6 +19,11 @@ A single server and a cluster are the same program. No database or message queue
 
 The operator guide is part of the program, and tests check its commands and settings. [Read it here](crates/oaktree-server/guide) or run `oak-server guide`.
 
+## Known limits
+
+- One file in a commit can be up to 16 GiB; `oak` refuses larger ones.
+- Someone who could read a request inside its encrypted connection could send it again to another server of the cluster, within a minute, or up to two if the clock of the client is ahead.
+
 ## Work on it
 
 ```sh
