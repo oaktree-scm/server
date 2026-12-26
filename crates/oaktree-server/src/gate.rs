@@ -279,7 +279,7 @@ impl App {
         access: Access,
     ) -> Result<Admitted, Refusal> {
         let peer = self.peer(parts);
-        let nobody = token.is_none() && !parts.headers.contains_key(header::AUTHORIZATION);
+        let has_authorization_header = parts.headers.contains_key(header::AUTHORIZATION);
         let method = parts.method.clone();
         let proof = text_header(&parts.headers, PROOF).map(str::to_string);
         let path = parts
@@ -289,17 +289,15 @@ impl App {
         let open = access == Access::AnyoneMayRead && self.config.anonymous_reads;
         let caller = self
             .work(move |service| {
-                if nobody && open {
-                    return Ok(service.auth().admit_anonymous(&peer, now_ns())?);
-                }
                 let presented = Presented {
                     peer: &peer,
                     bearer: token.as_deref(),
+                    has_authorization_header,
                     proof: proof.as_deref(),
                     method: method.as_str(),
                     path: &path,
                 };
-                Ok(service.auth().authenticate(&presented, now_ns())?)
+                Ok(service.auth().admit(&presented, open, now_ns())?)
             })
             .await?;
         let seat = self

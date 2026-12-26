@@ -2,7 +2,7 @@ use crate::{PlatformError, PlatformService};
 use crate::breakages::{LandingRecord, record_landing};
 use crate::checks::{CheckState, require_passed};
 use crate::comment_only::only_comments_changed;
-use crate::directory::grant_on;
+use crate::directory::{Resource, still_may};
 use crate::issues::close_referenced;
 use crate::leases::{Places, blocking_lease};
 use crate::merge_queue::left_by_landing;
@@ -11,23 +11,20 @@ use crate::operation::{Cx, Page, Run, emit_event, list_page};
 use crate::orgs::{AgentPolicy, load_team, require_org};
 use crate::pipeline_spec::Trigger;
 use crate::pipelines::{Purpose, Scheduler, Start, lane};
-use crate::repos::{Repo, as_resource, branch_ref, landing_policy, require_repo};
+use crate::repos::{Repo, branch_ref, landing_policy, require_repo};
 use crate::reviews::{
     Review, Verdict, VerdictKind, close_covered, load_review, mark_landed, open_comments,
     open_review_of, verdicts,
 };
 use oaktree_auth::{
     AuthError, Caller, Identity, Land, Permissions, Permit, RepoName, RepoRef, SecretSearch,
-    Subject, audit_permit, load_account, require_signature,
+    audit_permit, require_signature,
 };
-use oaktree_core::{Changeset, RepoPath};
+use oaktree_core::{Changeset, LandedChangeset, PathConflict, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::DerivationEngine;
 use oaktree_derive::TreeStager;
-use oaktree_merge::{
-    Attachment, LandOutcome, LandRequest, LandedChangeset, MergeError, PathConflict, base_of,
-    touched_paths,
-};
+use oaktree_merge::{Attachment, LandOutcome, LandRequest, MergeError, base_of, touched_paths};
 use oaktree_storage::Transaction;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -232,16 +229,10 @@ impl Scales {
         let who = Identity {
             subject: &verdict.subject,
             agent: verdict.agent.as_ref(),
-            via_installation: None,
+            via_installation: verdict.via_installation.as_deref(),
         };
-        if let Subject::Account { id } = &verdict.subject
-            && load_account(tx, id)?.is_none_or(|account| account.disabled)
-        {
-            return Ok(Some("that account was stopped".to_string()));
-        }
-        let grant = grant_on(tx, &who, &as_resource(&self.repo))?;
-        Ok((!grant.permissions.contains(Permissions::APPROVE))
-            .then(|| "they may no longer approve here".to_string()))
+        Ok(still_may(tx, &who, &Resource::from(&self.repo), Permissions::APPROVE)?
+            .map(str::to_string))
     }
 }
 

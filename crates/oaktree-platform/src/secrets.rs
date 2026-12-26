@@ -1,27 +1,20 @@
 use crate::{PlatformError, PlatformService};
 use crate::egress::Outbound;
 use crate::operation::{Cx, Page, Run, list_page};
-use crate::pipeline_spec::{check_patterns, matches_any};
+use crate::pipeline_spec::check_patterns;
 use crate::redact::Redactor;
-use crate::repos::Repo;
 use oaktree_crypto::{HybridKemPublicKey, KeyRing};
-use oaktree_iam::vault::{SECRETS, StoredSecret};
+use oaktree_iam::vault::{SECRETS, StoredSecret, check_secret_call, check_secret_use};
 use oaktree_storage::Transaction;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use zeroize::Zeroizing;
 pub use oaktree_api::secrets::*;
+pub use oaktree_iam::vault::SecretUse;
 
 const LARGEST_SECRET: usize = 64 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-
-pub struct SecretUse<'a> {
-    pub repo: &'a Repo,
-    pub trusted: bool,
-    pub on_branch: Option<&'a str>,
-    pub environment: Option<&'a str>,
-}
 
 fn check_name(name: &str) -> Result<(), PlatformError> {
     let fine = !name.is_empty()
@@ -39,42 +32,15 @@ fn check_name(name: &str) -> Result<(), PlatformError> {
     }
 }
 
-fn available(info: &SecretInfo, wanted: &SecretUse<'_>) -> Result<(), String> {
-    let name = &info.name;
-    if !wanted.trusted {
-        return Err(format!("'{name}' is not given to code from outside the project"));
-    }
-    if let Some(ids) = &info.repo_ids
-        && !ids.contains(&wanted.repo.id)
-    {
-        return Err(format!("'{name}' is not shared with this repository"));
-    }
-    if let Some(environment) = &info.environment
-        && wanted.environment != Some(environment)
-    {
-        return Err(format!("'{name}' is only for deployments to '{environment}'"));
-    }
-    if !info.branches.is_empty()
-        && !wanted
-            .on_branch
-            .is_some_and(|branch| matches_any(&info.branches, branch))
-    {
-        return Err(format!(
-            "'{name}' is only for changes that landed on {}",
-            info.branches.join(", ")
-        ));
-    }
-    Ok(())
-}
-
 fn find(
     tx: &mut Transaction,
-    repo: &Repo,
+    repo_id: &str,
+    org_id: &str,
     name: &str,
 ) -> Result<Option<(String, StoredSecret)>, PlatformError> {
-    for owner in [&repo.id, &repo.org_id] {
+    for owner in [repo_id, org_id] {
         if let Some(secret) = tx.get::<StoredSecret>(SECRETS, &format!("{owner}/{name}"))? {
-            return Ok(Some((owner.clone(), secret)));
+            return Ok(Some((owner.to_string(), secret)));
         }
     }
     Ok(None)
@@ -88,9 +54,9 @@ pub fn open_secrets(
 ) -> Result<BTreeMap<String, Zeroizing<Vec<u8>>>, PlatformError> {
     let mut opened = BTreeMap::new();
     for name in names {
-        let (owner, secret) = find(tx, wanted.repo, name)?
+        let (owner, secret) = find(tx, wanted.repo_id, wanted.org_id, name)?
             .ok_or_else(|| PlatformError::Blocked(format!("there is no secret '{name}'")))?;
-        available(&secret.info, wanted).map_err(PlatformError::Blocked)?;
+        check_secret_use(&secret.info, wanted)?;
         opened.insert(name.clone(), secret.open(keys, &owner)?);
     }
     Ok(opened)
@@ -240,28 +206,11 @@ impl Run<PlatformService> for DeleteOrgSecret {
 impl Run<PlatformService> for CallWithSecret {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<CallResult, PlatformError> {
         let repo = crate::repos::require_repo(cx.tx, &cx.permit.target().id)?;
-        let (owner, secret) = find(cx.tx, &repo, &self.name)?
+        let (owner, secret) = find(cx.tx, &repo.id, &repo.org_id, &self.name)?
             .ok_or_else(|| PlatformError::NotFound(format!("secret '{}'", self.name)))?;
         let url = cx.service.settings().egress.check_url(&self.url)?;
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        let shared = secret
-            .info
-            .repo_ids
-            .as_ref()
-            .is_none_or(|ids| ids.contains(&repo.id));
-        if !shared || !secret.info.hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
-            return Err(PlatformError::Blocked(format!(
-                "'{}' may not be sent to {host}",
-                self.name
-            )));
-        }
-        let is_limited = secret.info.environment.is_some() || !secret.info.branches.is_empty();
-        if is_limited && !cx.permit.is_person() {
-            return Err(PlatformError::Blocked(format!(
-                "'{}' is only for some branches or environments, so only a person can use it here",
-                self.name
-            )));
-        }
+        check_secret_call(cx.permit, &secret.info, &host)?;
         if cx.dry_run {
             return Ok(CallResult {
                 status: 0,

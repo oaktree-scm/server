@@ -193,11 +193,11 @@ fn check_owner<O>(cx: &Cx<'_, O>, experiment: &Experiment) -> Result<(), Platfor
 where
     O: Operation,
 {
-    if experiment.sponsor == cx.permit.sponsor() || cx.permit.may(Permissions::ADMIN_REPO) {
-        return Ok(());
-    }
-    let by = &experiment.created_by;
-    Err(PlatformError::Blocked(format!("'{by}' runs this experiment")))
+    Ok(cx.permit.check_sponsor_or(
+        &experiment.sponsor,
+        Permissions::ADMIN_REPO,
+        &format!("'{}' runs this experiment", experiment.created_by),
+    )?)
 }
 
 impl Run<PlatformService> for StopExperiment {

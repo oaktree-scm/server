@@ -694,10 +694,10 @@ impl Run<PlatformService> for StartRun {
         let change = resolve(cx.tx, &repo.id, revision)?;
         require_admitted(cx.tx, &repo.id, &change)?;
         if self.trust {
-            if !cx.permit.is_person() || !cx.permit.may(Permissions::LAND) {
-                return Err(PlatformError::Blocked(
-                    "only a person who may land changes can vouch for one".to_string(),
-                ));
+            let why = "only a person who may land changes can vouch for one";
+            cx.permit.check_person(why)?;
+            if !cx.permit.may(Permissions::LAND) {
+                return Err(PlatformError::Blocked(why.to_string()));
             }
             vouch(cx.tx, &repo.id, [change])?;
         }

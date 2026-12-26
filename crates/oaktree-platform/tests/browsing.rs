@@ -1,9 +1,9 @@
 mod support;
 
-use oaktree_core::{Contribution, ContributorRole};
+use oaktree_core::{Contribution, ContributorRole, ObjectKind};
 use oaktree_crypto::{HybridKeypair, ObjectId};
 use oaktree_platform::ErrorKind;
-use oaktree_storage::{DerivedSlot, ObjectKind};
+use oaktree_storage::DerivedSlot;
 use serde_json::{Value, json};
 use support::{Any, Person, TestResult, World, kind_of};
 

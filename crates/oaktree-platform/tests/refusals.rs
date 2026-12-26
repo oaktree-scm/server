@@ -1,10 +1,9 @@
 mod support;
 
-use oaktree_core::{FileMode, FileMutation, RepoPath};
+use oaktree_core::{FileMode, FileMutation, ObjectKind, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_platform::ErrorKind;
 use oaktree_platform::operation::Options;
-use oaktree_storage::ObjectKind;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use support::office::{Office, at};

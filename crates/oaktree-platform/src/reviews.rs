@@ -10,10 +10,10 @@ use crate::pipeline_spec::Trigger;
 use crate::pipelines::{Purpose, ReviewVersion, lane};
 use crate::repos::{branch_ref, require_repo};
 use oaktree_auth::Permissions;
-use oaktree_core::{Changeset, RepoPath};
+use oaktree_core::{Changeset, LandedChangeset, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::TreeStager;
-use oaktree_merge::{LandedChangeset, base_of, touched_paths};
+use oaktree_merge::{base_of, touched_paths};
 use oaktree_storage::Transaction;
 use serde_json::json;
 use std::ops::ControlFlow;
@@ -248,18 +248,17 @@ impl Run<PlatformService> for UpdateReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Review, PlatformError> {
         let repo_id = cx.target().id.clone();
         let mut review = load_review(cx.tx, &repo_id, self.number)?;
-        let own = review.author == cx.actor() || review.sponsor == cx.permit.sponsor();
-        if !own && !cx.permit.may(Permissions::ADMIN_REPO) {
-            return Err(PlatformError::Blocked(format!(
-                "only '{}' can change this review",
-                review.author
-            )));
-        }
+        cx.permit.check_actor_or_sponsor_or(
+            &review.author,
+            &review.sponsor,
+            Permissions::ADMIN_REPO,
+            &format!("only '{}' can change this review", review.author),
+        )?;
         if review.state == ReviewState::Landed {
             return Err(PlatformError::Conflict("this review has landed".to_string()));
         }
         if let Some(changes) = &self.changes {
-            if !own {
+            if !cx.permit.is_actor_or_sponsor(&review.author, &review.sponsor) {
                 return Err(PlatformError::Blocked(
                     "only its author can upload a new version".to_string(),
                 ));
@@ -479,12 +478,11 @@ impl Run<PlatformService> for ResolveComment {
             .tx
             .get(COMMENTS, &place)?
             .ok_or_else(|| PlatformError::NotFound(format!("comment {}", self.id)))?;
-        let involved = [&comment.author, &review.author].contains(&&cx.actor().to_string());
-        if !involved && !cx.permit.may(Permissions::WRITE_REPO) {
-            return Err(PlatformError::Blocked(
-                "only people working on this review can resolve comments".to_string(),
-            ));
-        }
+        cx.permit.check_any_actor_or(
+            &[&comment.author, &review.author],
+            Permissions::WRITE_REPO,
+            "only people working on this review can resolve comments",
+        )?;
         comment.resolved_by = self.resolved.then(|| cx.actor().to_string());
         cx.tx.put(COMMENTS, &place, &comment)?;
         Ok(comment)
@@ -552,6 +550,7 @@ impl Run<PlatformService> for GiveVerdict {
             reviewer: cx.actor().to_string(),
             subject: cx.permit.subject().clone(),
             agent: cx.permit.agent().cloned(),
+            via_installation: cx.permit.via_installation().map(str::to_string),
             is_person: cx.permit.is_person(),
             kind: self.verdict,
             head: self.head,

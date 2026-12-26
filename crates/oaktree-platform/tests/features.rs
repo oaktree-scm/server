@@ -6,7 +6,7 @@ use oaktree_platform::images::ImageName;
 use serde_json::{Value, json};
 use support::office::{Office, at, items, names};
 use support::runner::{report, runner};
-use support::{Any, TestResult, kind_of};
+use support::{Any, TestResult, World, kind_of};
 
 const PROJECT: &str = "[pipelines.test.jobs.unit]\nrun = ['make test']\noutputs = ['app']\n";
 
@@ -566,6 +566,47 @@ fn only_public_repositories_are_found_by_strangers() -> TestResult {
     world.call(&office.ana, "repo.delete", json!({ "org": "acme", "repo": "tool-one" }))?;
     let left = world.call(&eve, "repo.search", json!({ "name": "tool" }))?;
     assert_eq!(names(&left["items"], "name"), ["tool-two"]);
+    Ok(())
+}
+
+#[test]
+fn a_search_finds_what_can_be_opened_and_looks_only_so_far() -> TestResult {
+    let world = World::new()?;
+    let (olga, eve) = (world.admin("olga")?, world.person("eve")?);
+    let (ana, spam) = (world.person("ana")?, world.person("spam")?);
+    let public = |org: &str, name: &str| json!({ "org": org, "name": name, "visibility": "public" });
+    for number in 0..40 {
+        world.call(&spam, "repo.create", public("spam", &format!("tool-{number}")))?;
+    }
+    world.call(&ana, "repo.create", public("ana", "tool"))?;
+    let search = |limit: usize| -> Any<(Vec<String>, usize, usize)> {
+        let (mut found, mut pages, mut most, mut after) = (Vec::new(), 0, 0, Value::Null);
+        loop {
+            world.reads.take();
+            let ask = json!({ "name": "tool", "limit": limit, "after": after });
+            let page = world.call(&eve, "repo.search", ask)?;
+            most = most.max(world.reads.take().values().sum());
+            pages += 1;
+            assert!(items(&page["items"]).len() <= limit);
+            found.extend(names(&page["items"], "name").iter().map(|name| (*name).to_string()));
+            after = page["next"].clone();
+            if after.is_null() {
+                return Ok((found, pages, most));
+            }
+        }
+    };
+    assert_eq!(search(50)?.0.len(), 41);
+    let suspend = json!({ "org": "spam", "suspend": "it sent spam" });
+    world.call(&olga, "org.administer", suspend)?;
+    let get = json!({ "org": "spam", "repo": "tool-1" });
+    assert_eq!(kind_of(world.call(&eve, "repo.get", get)), Some(ErrorKind::NotFound));
+    let (found, pages, _) = search(50)?;
+    assert_eq!((found.len(), pages), (1, 1), "repositories of a suspended organization: {found:?}");
+    let (found, _, most) = search(1)?;
+    assert_eq!(found.len(), 1);
+    assert!(most <= 100, "one page read {most} records");
+    world.call(&olga, "org.administer", json!({ "org": "spam", "resume": true }))?;
+    assert_eq!(search(7)?.0.len(), 41);
     Ok(())
 }
 

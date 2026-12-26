@@ -4,9 +4,9 @@ use crate::objects::{admitted_with_prefix, require_admitted};
 use crate::operation::{Cx, Operation, Page, Run};
 use crate::repos::{Repo, require_repo};
 use oaktree_auth::{Permissions, RepoRef};
-use oaktree_core::validate_ref_name;
+use oaktree_core::{LARGEST_PAGE, validate_ref_name};
 use oaktree_crypto::ObjectId;
-use oaktree_storage::{LARGEST_PAGE, REFS, RefCasRequest, Transaction, parse_object_id};
+use oaktree_storage::{REFS, RefCasRequest, Transaction, parse_object_id};
 use serde_json::json;
 use std::collections::BTreeMap;
 pub use oaktree_api::refs::*;
@@ -163,7 +163,7 @@ impl Run<PlatformService> for SetRef {
         let id = cx.target().id.clone();
         let repo = require_repo(cx.tx, &id)?;
         let held = cx.tx.ref_target(&id, &self.name)?;
-        let limited = !cx.permit.token().claims.limits.write_paths.is_empty();
+        let limited = cx.permit.is_path_limited();
         if limited && (is_tag || held.is_some()) {
             return Err(PlatformError::Blocked(
                 "this token may only change some paths, so it can't tag, move or delete".to_string(),
@@ -230,7 +230,7 @@ impl Run<PlatformService> for RefHistory {
     fn run(
         &self,
         cx: &mut Cx<'_, Self>,
-    ) -> Result<Vec<oaktree_storage::RefOpLogEntry>, PlatformError> {
+    ) -> Result<Vec<oaktree_core::RefOpLogEntry>, PlatformError> {
         let size = Page::<()>::size(self.limit);
         Ok(cx
             .service

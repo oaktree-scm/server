@@ -1,9 +1,9 @@
 mod support;
 
+use oaktree_core::ObjectKind;
 use oaktree_crypto::ObjectId;
 use oaktree_derive::TreeStager;
 use oaktree_platform::{ErrorKind, PlatformError};
-use oaktree_storage::ObjectKind;
 use serde_json::{Value, json};
 use support::runner::{TestRunner, runner};
 use support::{Any, Person, TestResult, World, kind_of};

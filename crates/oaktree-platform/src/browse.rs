@@ -5,11 +5,10 @@ use crate::refs::resolve;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use oaktree_auth::{Action, Permit, RepoRef};
-use oaktree_core::{Changeset, RepoPath, unified_hunks};
+use oaktree_core::{BlameArtifact, Changeset, CodeSearchHit, RepoPath, unified_hunks};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{
-    BlameArtifact, CodeSearchHit, Copies, DirEntry, FileEntry, TreeDiffChange, TreeManifestEngine,
-    TreeStager, View, find_copies,
+    Copies, DirEntry, FileEntry, TreeDiffChange, TreeManifestEngine, TreeStager, View, find_copies,
 };
 use oaktree_storage::Transaction;
 use std::collections::BTreeMap;

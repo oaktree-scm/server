@@ -1,17 +1,16 @@
 use crate::{PlatformError, PlatformService};
-use crate::accounts::{AccountView, own_account};
+use crate::accounts::{AccountView, close_account, own_account};
 use crate::operation::{Cx, Run};
 use crate::orgs::{
-    Closed, Org, disband, drop_member, invitations_of, load_org, memberships_of, require_org,
-    save_org, withdraw_invitation,
+    CLOSED, Org, close_org, invitations_of, load_org, memberships_of, require_org,
 };
 use crate::repos::{live_repos, repos_of};
-use oaktree_auth::{OrgName, TOKEN_RECORDS, TokenRecord, Ttl, list_accounts, save_account};
+use oaktree_auth::{TOKEN_RECORDS, TokenRecord, Ttl};
+use oaktree_iam::IamError;
 use oaktree_storage::Transaction;
 use serde_json::Value;
 pub use oaktree_api::closing::*;
 
-const CLOSED: &str = "sys.closed_orgs";
 const KEEP_CLOSED: Ttl = Ttl::days(30);
 const PAGE: usize = 100;
 const OWNED_BY_ORG: [(&str, &str); 3] = [
@@ -20,78 +19,19 @@ const OWNED_BY_ORG: [(&str, &str); 3] = [
     ("sys.oidc_policies", "org_id"),
 ];
 
-fn check_name(said: &str, name: &str) -> Result<(), PlatformError> {
-    if said == name {
-        return Ok(());
-    }
-    Err(PlatformError::Validation(format!("to confirm, repeat the name '{name}'")))
-}
-
-fn check_empty(tx: &mut Transaction, org: &Org) -> Result<(), PlatformError> {
-    let left = live_repos(tx, &org.id, 5)?;
-    if left.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<String> = left.iter().map(|name| format!("{}/{name}", org.slug)).collect();
-    Err(PlatformError::Conflict(format!(
-        "delete or transfer the repositories first: {}",
-        names.join(", ")
-    )))
-}
-
-fn close(tx: &mut Transaction, mut org: Org, now_ns: i64) -> Result<Org, PlatformError> {
-    check_empty(tx, &org)?;
-    org.closed = Some(Closed {
-        at_ns: now_ns,
-        reason: "it was deleted".to_string(),
-    });
-    save_org(tx, &org)?;
-    disband(tx, &org.id)?;
-    tx.put(CLOSED, &format!("{now_ns:020}/{}", org.id), &org.slug)?;
-    Ok(org)
+fn check_repos(tx: &mut Transaction, org_id: &str) -> Result<Vec<String>, IamError> {
+    live_repos(tx, org_id, 5).map_err(|error| match error {
+        PlatformError::Storage(inner) => IamError::Storage(inner),
+        PlatformError::NotFound(what) => IamError::NotFound(what),
+        other => IamError::Conflict(other.to_string()),
+    })
 }
 
 impl Run<PlatformService> for DeleteOrg {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Org, PlatformError> {
-        if !cx.permit.is_person() {
-            return Err(PlatformError::Blocked("a person has to do this".to_string()));
-        }
+        cx.permit.check_person("a person has to do this")?;
         let org = require_org(cx.tx, &cx.target().id.clone())?;
-        check_name(&self.confirm, &org.slug)?;
-        if org.personal {
-            return Err(PlatformError::Conflict(
-                "this goes away together with its account: oak account delete".to_string(),
-            ));
-        }
-        close(cx.tx, org, cx.now_ns)
-    }
-}
-
-impl Run<PlatformService> for AdministerOrg {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Org, PlatformError> {
-        let mut org = crate::directory::find_org(cx.tx, OrgName(&self.org))?;
-        if self.resume && self.suspend.is_some() {
-            return Err(PlatformError::Validation("either suspend or resume".to_string()));
-        }
-        if self.resume {
-            org.closed = None;
-            let marks: Vec<(String, String)> = cx.tx.list(CLOSED, "", None, usize::MAX)?;
-            for (place, _) in marks.iter().filter(|(place, _)| place.ends_with(&org.id)) {
-                cx.tx.delete(CLOSED, place)?;
-            }
-        }
-        if let Some(reason) = &self.suspend {
-            oaktree_core::validate_clean_text(reason, 500)?;
-            org.closed = Some(Closed {
-                at_ns: cx.now_ns,
-                reason: reason.clone(),
-            });
-        }
-        org.quota.most_repos = self.most_repos.or(org.quota.most_repos);
-        org.quota.most_bytes_per_repo =
-            self.most_bytes_per_repo.or(org.quota.most_bytes_per_repo);
-        save_org(cx.tx, &org)?;
-        Ok(org)
+        Ok(close_org(cx.tx, org, Some(&self.confirm), cx.now_ns, check_repos)?)
     }
 }
 
@@ -143,40 +83,15 @@ impl Run<PlatformService> for ExportAccount {
 
 impl Run<PlatformService> for DeleteAccount {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountView, PlatformError> {
-        if !cx.permit.is_person() {
-            return Err(PlatformError::Blocked("only you can do this yourself".to_string()));
-        }
-        let mut account = own_account(cx.tx, cx.permit.subject())?;
-        check_name(&self.confirm, &account.id)?;
-        if account.platform_admin {
-            let all = list_accounts(cx.tx, None, usize::MAX)?;
-            if !all.iter().any(|one| one.platform_admin && !one.disabled && one.id != account.id) {
-                return Err(PlatformError::Conflict(
-                    "you are the only administrator of this server; appoint another first"
-                        .to_string(),
-                ));
-            }
-        }
-        for held in memberships_of(cx.tx, &account.id)? {
-            if held.org.personal && held.org.slug == account.id {
-                close(cx.tx, held.org, cx.now_ns)?;
-            } else {
-                drop_member(cx.service.auth(), cx.tx, &held.org.id, &account.id)?;
-            }
-        }
-        for invitation in invitations_of(cx.tx, &account.id)? {
-            withdraw_invitation(cx.tx, &account.id, &invitation.org_id)?;
-        }
-        account.display_name.clone_from(&account.id);
-        account.platform_admin = false;
-        account.disabled = true;
-        for key in &mut account.keys {
-            key.label = "removed".to_string();
-            key.removed_at_ns.get_or_insert(cx.now_ns);
-        }
-        save_account(cx.tx, &account)?;
-        cx.service.auth().revoke_all(cx.tx, &format!("account:{}", account.id))?;
-        Ok(account.into())
+        cx.permit.check_person("only you can do this yourself")?;
+        Ok(close_account(
+            cx.service.auth(),
+            cx.tx,
+            cx.permit.subject(),
+            &self.confirm,
+            cx.now_ns,
+            check_repos,
+        )?)
     }
 }
 

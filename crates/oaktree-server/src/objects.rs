@@ -8,6 +8,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use http::header;
 use oaktree_auth::{Caller, ReadRepo, RepoName, RepoRef, Upload};
+use oaktree_core::RawCasWireFrame;
 use oaktree_crypto::ObjectId;
 use oaktree_platform::PlatformService;
 use oaktree_platform::objects::{self, Fetched, Item, LARGEST_FETCH};
@@ -15,7 +16,6 @@ use oaktree_protocol::{
     FetchRequest, PACK_TYPE, PackReader, WantedObject, begin_pack, end_pack, write_frame,
     write_held,
 };
-use oaktree_storage::RawCasWireFrame;
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -42,7 +42,7 @@ pub async fn upload(
             };
             let permit = service
                 .catalog()
-                .look(|tx| service.auth().authorize::<Upload, RepoRef>(tx, &caller, name, now))?;
+                .look(|tx| service.auth().authorize_route::<Upload, RepoRef>(tx, &caller, name, now))?;
             if frames.is_empty() {
                 return Ok(0);
             }
@@ -102,7 +102,7 @@ pub async fn missing(
                 repo: &repo,
             };
             service.catalog().look(|tx| {
-                let permit = service.auth().authorize::<Upload, RepoRef>(
+                let permit = service.auth().authorize_route::<Upload, RepoRef>(
                     tx,
                     &admitted.caller,
                     name,
@@ -148,8 +148,9 @@ fn fetch_some(
         byte_limit: SEND_AT_ONCE,
     };
     service.catalog().look(|tx| {
-        let permit =
-            service.auth().authorize::<ReadRepo, RepoRef>(tx, &wanted.caller, name, now_ns())?;
+        let permit = service
+            .auth()
+            .authorize_route::<ReadRepo, RepoRef>(tx, &wanted.caller, name, now_ns())?;
         service.fetch_objects(tx, &permit, &asked)
     })
 }

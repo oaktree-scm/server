@@ -7,11 +7,11 @@ use crate::repos::{Repo, branch_ref, require_repo};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use oaktree_auth::{Permissions, RepoRef, require_signature};
-use oaktree_core::{Changeset, FileMode, FileMutation, RepoPath};
+use oaktree_core::{Changeset, FileMode, FileMutation, PathConflict, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::TreeStager;
 use oaktree_merge::{
-    MAX_STACK_CHANGESETS, MergeOutcome, PathConflict, RebaseStackOutcome, Signer, ThreeWayMerger,
+    MAX_STACK_CHANGESETS, MergeOutcome, RebaseStackOutcome, Signer, ThreeWayMerger,
     rebase_changeset_stack, touched_paths,
 };
 use oaktree_storage::Transaction;

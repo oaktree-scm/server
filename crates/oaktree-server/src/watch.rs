@@ -4,7 +4,7 @@ use crate::streams::{Flow, flow};
 use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use http::header;
-use oaktree_auth::{Caller, OrgName, RepoName};
+use oaktree_auth::{Caller, OrgName, OrgRef, ReadOrg, ReadRepo, RepoName, RepoRef};
 use oaktree_platform::following::{Followed, News};
 use oaktree_platform::{PlatformError, PlatformService};
 use oaktree_protocol::{ErrorBody, EVENTS_TYPE};
@@ -90,14 +90,31 @@ fn look_up(
     query: &WatchQuery,
     after: Option<u64>,
 ) -> Result<News, PlatformError> {
+    let now = now_ns();
     let followed = match &query.repo {
-        Some(repo) => Followed::Repo(RepoName {
-            org: &query.org,
-            repo,
-        }),
-        None => Followed::Org(OrgName(&query.org)),
+        Some(repo) => {
+            let name = RepoName {
+                org: &query.org,
+                repo,
+            };
+            service.catalog().look(|tx| {
+                service
+                    .auth()
+                    .authorize_route::<ReadRepo, RepoRef>(tx, caller, name, now)
+            })?;
+            Followed::Repo(name)
+        }
+        None => {
+            let name = OrgName(&query.org);
+            service.catalog().look(|tx| {
+                service
+                    .auth()
+                    .authorize_route::<ReadOrg, OrgRef>(tx, caller, name, now)
+            })?;
+            Followed::Org(name)
+        }
     };
-    service.news(caller, followed, after, PAGE, now_ns())
+    service.news(caller, followed, after, PAGE, now)
 }
 
 pub async fn follow(

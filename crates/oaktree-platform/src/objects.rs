@@ -1,12 +1,12 @@
 use crate::orgs::require_org;
 use crate::repos::{ForkPoint, Repo, load_repo, require_repo};
 use crate::{PlatformError, PlatformService};
-use oaktree_auth::{Action, AuthError, Permissions, Permit, ReadRepo, RepoRef};
-use oaktree_core::{BlobDescriptor, Changeset, RepoPath};
+use oaktree_auth::{Action, Permit, ReadRepo, RepoRef};
+use oaktree_core::{BlobDescriptor, Changeset, ObjectKind, RawCasWireFrame, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{DirEntry, TreeStager};
 use oaktree_merge::StackShape;
-use oaktree_storage::{DerivedSlot, ObjectKind, RawCasWireFrame, Transaction};
+use oaktree_storage::{DerivedSlot, Transaction};
 use std::collections::{BTreeMap, HashSet};
 
 pub const POOL: &str = "repo.pool";
@@ -582,13 +582,5 @@ impl Located<'_> {
         let found = parts.contains(part);
         self.parts = Some((*blob, parts));
         Ok(found)
-    }
-}
-
-pub fn require_full_view<A: Action>(permit: &Permit<A, RepoRef>) -> Result<(), PlatformError> {
-    if permit.unreadable_paths().is_empty() || permit.may(Permissions::ADMIN_REPO) {
-        Ok(())
-    } else {
-        Err(AuthError::NotVisible("part of this repository".to_string()).into())
     }
 }

@@ -2,16 +2,15 @@ use crate::{PlatformError, PlatformService};
 use crate::breakages::REPAIR_ORDERS;
 use crate::directory::validate_slug;
 use crate::merge_queue::{QUEUES, QUEUE_ENTRIES};
-use crate::objects::{ADMITTED, KEPT, POOL, PROOFS, VOUCHED, require_full_view};
+use crate::objects::{ADMITTED, KEPT, POOL, PROOFS, VOUCHED};
 use crate::operation::{Cx, Run, emit_event};
 use crate::pipelines::EVERY_LANE;
 use crate::repos::{Repo, adopt_repo, load_repo, require_repo};
 use oaktree_api::admin::{DistrustServer, ListTrustedServers, TrustServer};
 use oaktree_auth::{AdminRepo, Caller, OrgName, OrgRef, RepoName, RepoRef, audit_permit, random_id};
+use oaktree_core::{ObjectKind, RawCasWireFrame};
 use oaktree_crypto::{ContentHasher, HybridSignature, ObjectId};
-use oaktree_storage::{
-    EVENTS, OPLOG, ObjectKind, RawCasWireFrame, Snapshot, StorageError, counter_key,
-};
+use oaktree_storage::{EVENTS, OPLOG, Snapshot, StorageError, counter_key};
 use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -159,7 +158,9 @@ fn split_object(body: Vec<u8>) -> Result<RawCasWireFrame, PlatformError> {
         rest.split_first_chunk::<6>().ok_or_else(bad)?;
     Ok(RawCasWireFrame {
         id: ObjectId::from_bytes(*id),
-        kind: ObjectKind::from_tag(*kind)?,
+        kind: ObjectKind::from_tag(*kind).ok_or_else(|| {
+            StorageError::CorruptFrame(format!("invalid object kind tag: {kind}"))
+        })?,
         raw_len: u32::from_le_bytes([*a, *b, *c, *d]),
         compressed: *compressed == 1,
         payload: payload.to_vec(),
@@ -216,7 +217,7 @@ impl PlatformService {
             let permit = self
                 .auth()
                 .authorize::<AdminRepo, RepoRef>(tx, caller, name, now_ns)?;
-            require_full_view(&permit)?;
+            permit.check_full_view()?;
             audit_permit(tx, &permit, "repo.export", json!({}), now_ns)?;
             Ok(ArchiveHead {
                 format: FORMAT,

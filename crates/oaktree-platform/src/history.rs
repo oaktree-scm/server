@@ -3,8 +3,8 @@ use crate::landing::landed_as;
 use crate::objects::is_admitted;
 use crate::operation::{Cx, Run};
 use crate::refs::resolve;
+use oaktree_core::LandedChangeset;
 use oaktree_crypto::ObjectId;
-use oaktree_merge::LandedChangeset;
 use std::collections::{BinaryHeap, HashSet};
 pub use oaktree_api::history::*;
 

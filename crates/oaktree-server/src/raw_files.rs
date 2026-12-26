@@ -47,8 +47,9 @@ pub async fn repo_file(
             };
             let path = RepoPath::new(&path)?;
             let file = service.catalog().look(|tx| {
-                let permit =
-                    service.auth().authorize::<ReadRepo, RepoRef>(tx, &caller, name, now_ns())?;
+                let permit = service
+                    .auth()
+                    .authorize_route::<ReadRepo, RepoRef>(tx, &caller, name, now_ns())?;
                 service.locate_file(tx, &permit, &at.revision, &path)
             })?;
             Ok(Contents {
@@ -78,8 +79,9 @@ pub async fn release_file(
                 repo: &repo,
             };
             let (_, asset) = service.catalog().look(|tx| {
-                let permit =
-                    service.auth().authorize::<ReadRepo, RepoRef>(tx, &caller, name, now_ns())?;
+                let permit = service
+                    .auth()
+                    .authorize_route::<ReadRepo, RepoRef>(tx, &caller, name, now_ns())?;
                 service.released_file(tx, &permit, &tag, &file)
             })?;
             Ok(Contents {
@@ -135,7 +137,9 @@ pub async fn export(
             repo: &allowed_repo,
         };
         service.catalog().look(|tx| -> Result<(), PlatformError> {
-            service.auth().authorize::<AdminRepo, RepoRef>(tx, &allowed_caller, name, now_ns())?;
+            service
+                .auth()
+                .authorize_route::<AdminRepo, RepoRef>(tx, &allowed_caller, name, now_ns())?;
             Ok(())
         })
     })
@@ -201,7 +205,9 @@ pub async fn import(
     app.work(move |service| {
         service.catalog().look(|tx| -> Result<(), PlatformError> {
             let org = OrgName(&allowed_org);
-            service.auth().authorize::<AdminRepo, OrgRef>(tx, &allowed_caller, org, now_ns())?;
+            service
+                .auth()
+                .authorize_route::<AdminRepo, OrgRef>(tx, &allowed_caller, org, now_ns())?;
             Ok(())
         })
     })

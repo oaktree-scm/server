@@ -149,3 +149,51 @@ fn an_issue_is_discussed_edited_closed_and_reopened() -> TestResult {
     assert_eq!(comments["items"][0]["body"], json!("Look here"));
     Ok(())
 }
+
+#[test]
+fn sorting_and_editing_issues_of_others_needs_triage() -> TestResult {
+    let world = World::new()?;
+    let ana = world.person("ana")?;
+    let (bob, eve) = (world.person("bob")?, world.person("eve")?);
+    world.call(&ana, "org.create", json!({ "slug": "acme" }))?;
+    let join = json!({ "org": "acme", "account": "bob", "role": "member" });
+    world.call(&ana, "member.set", join)?;
+    world.call(&bob, "invitation.answer", json!({ "from": "acme" }))?;
+    let new = json!({ "org": "acme", "name": "app", "visibility": "public" });
+    world.call(&ana, "repo.create", new)?;
+    let at = |extra: Value| {
+        let mut all = app(extra);
+        all["org"] = json!("acme");
+        all
+    };
+    world.call(&ana, "issue.create", at(json!({ "title": "Mine" })))?;
+    let give = |role: &str| {
+        world.call(&ana, "collaborator.set", at(json!({ "account": "eve", "role": role })))
+    };
+    let others = [
+        ("issue.update", json!({ "number": 1, "state": "closed", "title": "Changed" })),
+        ("issue.update", json!({ "number": 1, "labels": ["bug"] })),
+        ("issue.create", json!({ "title": "Sorted", "labels": ["bug"] })),
+        ("campaign.set", json!({ "title": "Plan", "issues": [1] })),
+    ];
+    give("read")?;
+    for who in [&eve, &bob] {
+        for (name, input) in &others {
+            let refused = kind_of(world.call(who, name, at(input.clone())));
+            assert_eq!(refused, Some(ErrorKind::Forbidden), "{} {name} {input}", who.name);
+        }
+        let own = world.call(who, "issue.create", at(json!({ "title": "Broken" })))?;
+        let number = &own["number"];
+        let edit = json!({ "number": number, "title": "Still broken", "state": "closed" });
+        world.call(who, "issue.update", at(edit))?;
+        let sort = json!({ "number": number, "labels": ["bug"] });
+        assert_eq!(kind_of(world.call(who, "issue.update", at(sort))), Some(ErrorKind::Forbidden));
+    }
+    let kept = world.call(&ana, "issue.get", at(json!({ "number": 1 })))?;
+    assert_eq!((&kept["title"], &kept["state"]), (&json!("Mine"), &json!("open")));
+    give("triage")?;
+    for (name, input) in &others {
+        world.call(&eve, name, at(input.clone())).map_err(|error| format!("{name} {input}: {error}"))?;
+    }
+    Ok(())
+}

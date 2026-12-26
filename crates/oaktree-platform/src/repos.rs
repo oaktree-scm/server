@@ -2,15 +2,14 @@ use crate::{PlatformError, PlatformService};
 use crate::archive::REPO_SPACES;
 use crate::breakages::allow_repairs;
 use crate::directory::{
-    Resource, Resources, claim_repo_name, find_org, forward_repo_name, permissions_on,
-    release_repo_name, validate_slug,
+    Findable, Resource, Resources, check_collaborator, check_copy_out, claim_repo_name, find_org,
+    forward_repo_name, redact_repo, release_repo_name, shown_repo, validate_slug,
 };
 use crate::objects::share_pool;
-use crate::operation::{Cx, Page, Run, list_page};
+use crate::operation::{Cx, Page, Run};
 use crate::orgs::{Role, require_org};
 use oaktree_auth::{
-    AdminOrg, OrgName, OrgRef, Permissions, ReadOrg, ReadRepo, RepoName, RepoRef, Ttl,
-    active_account, random_id,
+    AdminOrg, OrgName, OrgRef, Permissions, ReadOrg, ReadRepo, RepoName, RepoRef, Ttl, random_id,
 };
 use oaktree_core::{validate_clean_text, validate_ref_name};
 use oaktree_iam::IamError;
@@ -222,11 +221,7 @@ impl Run<PlatformService> for ListRepos {
                 if repo.deleted_at_ns.is_some() != self.deleted {
                     continue;
                 }
-                let grant = permissions_on(cx.tx, &token, &as_resource(&repo))?;
-                if !grant.contains(Permissions::READ_ORG) {
-                    repo.collaborators.clear();
-                }
-                if grant.contains(needed) {
+                if shown_repo(cx.tx, &token, &mut repo, needed)? {
                     found.push((id, repo));
                 }
             }
@@ -245,8 +240,11 @@ impl Run<PlatformService> for GetRepo {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
-        if !cx.permit.may(Permissions::READ_ORG) {
+        if !cx.permit.may_see_collaborators() {
             repo.collaborators.clear();
+        }
+        if !cx.permit.may_see_path_rules() {
+            repo.path_rules.clear();
         }
         Ok(repo)
     }
@@ -273,10 +271,9 @@ impl Run<PlatformService> for UpdateRepo {
             repo.default_branch = full["heads/".len()..].to_string();
         }
         if let Some(visibility) = self.visibility {
-            if visibility != repo.visibility && !cx.permit.is_person() {
-                return Err(PlatformError::Blocked(
-                    "a person has to change who can see a repository".to_string(),
-                ));
+            if visibility != repo.visibility {
+                cx.permit
+                    .check_person("a person has to change who can see a repository")?;
             }
             repo.visibility = visibility;
         }
@@ -340,13 +337,8 @@ impl Run<PlatformService> for SetCollaborator {
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
         match self.role {
-            Some(Role::Owner | Role::Member) => {
-                return Err(PlatformError::Validation(
-                    "collaborators can have 'read', 'triage', 'write' or 'maintainer'".to_string(),
-                ));
-            }
             Some(role) => {
-                active_account(cx.tx, &self.account)?;
+                check_collaborator(cx.tx, &self.account, role)?;
                 repo.collaborators.insert(self.account.clone(), role);
             }
             None => {
@@ -396,11 +388,7 @@ impl Run<PlatformService> for TransferRepo {
 
 impl Run<PlatformService> for DeleteRepo {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Repo, PlatformError> {
-        if !cx.permit.is_person() {
-            return Err(PlatformError::Blocked(
-                "a person has to delete a repository".to_string(),
-            ));
-        }
+        cx.permit.check_person("a person has to delete a repository")?;
         let id = cx.target().id.clone();
         let mut repo = require_repo(cx.tx, &id)?;
         cx.service.scheduler(cx.tx).set_aside(&repo)?;
@@ -446,25 +434,9 @@ impl Run<PlatformService> for ForkRepo {
             org: &self.from_org,
             repo: &self.from_repo,
         })?;
-        if !from.unreadable_paths().is_empty() {
-            return Err(PlatformError::Blocked(
-                "you can't read all of this repository, so you can't fork it".to_string(),
-            ));
-        }
         let source = require_repo(cx.tx, &from.target().id)?;
         let org_id = cx.target().id.clone();
-        let leaves = source.visibility != Visibility::Public && source.org_id != org_id;
-        if (leaves || source.has_hidden_paths()) && !from.may(Permissions::ADMIN_REPO) {
-            return Err(PlatformError::Blocked(
-                "only an administrator can copy a private repository to another organization, or \
-                 one with hidden folders"
-                    .to_string(),
-            ));
-        }
-        let visibility = match source.has_hidden_paths() {
-            true => Visibility::Private,
-            false => source.visibility,
-        };
+        let visibility = check_copy_out(&from, source.visibility, source.has_hidden_paths(), &org_id)?;
         let creator = cx.actor().to_string();
         let name = self.name.as_ref().unwrap_or(&source.name);
         validate_slug(name)?;
@@ -506,29 +478,35 @@ impl Run<PlatformService> for ForkRepo {
 
 impl Run<PlatformService> for SearchRepos {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<Repo>, PlatformError> {
-        list_page(cx.tx, REPOS, "", self.after.as_deref(), self.limit, |repo: &Repo| {
-            repo.visibility == Visibility::Public
-                && repo.deleted_at_ns.is_none()
+        const MOST_SCANNED: usize = 64;
+        let size = Page::<Repo>::size(self.limit);
+        let batch: Vec<(String, Repo)> =
+            cx.tx.list(REPOS, "", self.after.as_deref(), MOST_SCANNED)?;
+        let reached_end = batch.len() < MOST_SCANNED;
+        let mut findable = Findable::default();
+        let token = cx.permit.token();
+        let mut items = Vec::new();
+        let mut last_scanned = None;
+        for (key, mut repo) in batch {
+            let matches = repo.deleted_at_ns.is_none()
                 && repo.name.contains(&self.name)
+                && findable.is_findable(cx.tx, &Resource::from(&repo))?;
+            if matches {
+                if items.len() == size {
+                    return Ok(Page {
+                        items,
+                        next: last_scanned,
+                    });
+                }
+                redact_repo(cx.tx, token, &mut repo)?;
+                items.push(repo);
+            }
+            last_scanned = Some(key);
+        }
+        Ok(Page {
+            items,
+            next: (!reached_end).then_some(last_scanned).flatten(),
         })
-        .map(|page| {
-            page.map(|mut repo| {
-                repo.collaborators.clear();
-                repo
-            })
-        })
-    }
-}
-
-pub fn as_resource(repo: &Repo) -> Resource<'_> {
-    Resource {
-        id: &repo.id,
-        name: &repo.name,
-        org_id: &repo.org_id,
-        visibility: repo.visibility,
-        archived: repo.archived,
-        collaborators: &repo.collaborators,
-        path_rules: &repo.path_rules,
     }
 }
 
@@ -543,7 +521,7 @@ impl Resources for Repositories {
     ) -> Result<bool, IamError> {
         let held: Option<Repo> = tx.get_known(REPOS, id)?;
         match held.filter(|repo| repo.deleted_at_ns.is_none()) {
-            Some(repo) => look(tx, &as_resource(&repo)).map(|()| true),
+            Some(repo) => look(tx, &Resource::from(&repo)).map(|()| true),
             None => Ok(false),
         }
     }

@@ -123,9 +123,8 @@ impl Run<PlatformService> for RenewLease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Lease, PlatformError> {
         let key = format!("{}/{}", cx.target().id, self.id);
         let mut lease = held_lease(cx.tx, &key, cx.now_ns)?;
-        if lease.holder != cx.actor() {
-            return Err(PlatformError::Blocked(format!("'{}' holds this lease", lease.holder)));
-        }
+        cx.permit
+            .check_actor(&lease.holder, &format!("'{}' holds this lease", lease.holder))?;
         lease.expires_at_ns = self.ttl_seconds.min(LONGEST).after(cx.now_ns);
         cx.tx.put(LEASES, &key, &lease)?;
         Ok(lease)
@@ -136,10 +135,12 @@ impl Run<PlatformService> for ReleaseLease {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Lease, PlatformError> {
         let key = format!("{}/{}", cx.target().id, self.id);
         let lease = held_lease(cx.tx, &key, cx.now_ns)?;
-        let sponsors = cx.permit.is_person() && lease.sponsor == cx.permit.sponsor();
-        if lease.holder != cx.actor() && !sponsors && !cx.permit.may(Permissions::ADMIN_REPO) {
-            return Err(PlatformError::Blocked(format!("'{}' holds this lease", lease.holder)));
-        }
+        cx.permit.check_holder_or_sponsor(
+            &lease.holder,
+            &lease.sponsor,
+            Permissions::ADMIN_REPO,
+            &format!("'{}' holds this lease", lease.holder),
+        )?;
         cx.tx.delete(LEASES, &key)?;
         cx.emit("lease.released", json!({ "id": lease.id }))?;
         Ok(lease)

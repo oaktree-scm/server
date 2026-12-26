@@ -2,7 +2,7 @@ use crate::{PlatformError, PlatformService};
 use crate::directory::check_shown_name;
 use crate::operation::{Cx, Page, Run, list_page};
 use crate::reviews::load_review;
-use oaktree_auth::{Permissions, active_account};
+use oaktree_auth::active_account;
 use oaktree_core::validate_clean_text;
 use oaktree_crypto::ObjectId;
 use oaktree_storage::Transaction;
@@ -64,12 +64,10 @@ impl Run<PlatformService> for CreateIssue {
         for name in self.labels.iter().chain(&self.milestone) {
             check_shown_name(name)?;
         }
-        let triage = cx.permit.may(Permissions::READ_ORG);
         let sorted = !(self.labels.is_empty() && self.assignees.is_empty() && self.milestone.is_none());
-        if sorted && !triage {
-            return Err(PlatformError::Blocked(
-                "only members can set labels, assignees or milestones".to_string(),
-            ));
+        if sorted {
+            cx.permit
+                .check_triage("only members can set labels, assignees or milestones")?;
         }
         check_assignees(cx.tx, &self.assignees)?;
         let repo_id = cx.target().id.clone();
@@ -124,13 +122,10 @@ impl Run<PlatformService> for UpdateIssue {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Issue, PlatformError> {
         let repo_id = cx.target().id.clone();
         let mut issue = load_issue(cx.tx, &repo_id, self.number)?;
-        let member = cx.permit.may(Permissions::READ_ORG);
         let sorting =
             self.labels.is_some() || self.assignees.is_some() || self.milestone.is_some();
-        if !member && (issue.author != cx.actor() || sorting) {
-            return Err(PlatformError::Blocked(
-                "only members can change this issue".to_string(),
-            ));
+        if issue.author != cx.actor() || sorting {
+            cx.permit.check_triage("only members can change this issue")?;
         }
         if let Some(title) = &self.title {
             check_title(title)?;
@@ -196,9 +191,8 @@ impl Run<PlatformService> for EditIssueComment {
             .tx
             .get(COMMENTS, &place)?
             .ok_or_else(|| PlatformError::NotFound(format!("comment {}", self.id)))?;
-        if comment.author != cx.actor() {
-            return Err(PlatformError::Blocked("you can only edit your own comments".to_string()));
-        }
+        cx.permit
+            .check_actor(&comment.author, "you can only edit your own comments")?;
         comment.body.clone_from(&self.body);
         comment.edited_at_ns = Some(cx.now_ns);
         cx.tx.put(COMMENTS, &place, &comment)?;
@@ -253,9 +247,7 @@ impl Run<PlatformService> for SetCampaign {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Campaign, PlatformError> {
         check_title(&self.title)?;
         check_body(&self.objective)?;
-        if !cx.permit.may(Permissions::READ_ORG) {
-            return Err(PlatformError::Blocked("only members can run campaigns".to_string()));
-        }
+        cx.permit.check_triage("only members can run campaigns")?;
         let repo_id = cx.target().id.clone();
         for number in &self.issues {
             load_issue(cx.tx, &repo_id, *number)?;

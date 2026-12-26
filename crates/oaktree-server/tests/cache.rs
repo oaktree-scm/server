@@ -1,9 +1,9 @@
 use oaktree_client::{Client, ClientError, Identity, SOCKET, Transport};
+use oaktree_core::ObjectKind;
 use oaktree_crypto::{ObjectId, TrustedRoots};
 use oaktree_protocol::{FetchRequest, WantedObject};
 use oaktree_server::config::Tls;
 use oaktree_server::{CacheConfig, CacheNode};
-use oaktree_storage::ObjectKind;
 use oaktree_testing::scrape::measures;
 use oaktree_testing::{Any, Bench, Made, Person, Server, free_address};
 use serde_json::{Value, json};

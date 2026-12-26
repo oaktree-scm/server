@@ -1,5 +1,6 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use oaktree_client::Transport;
+use oaktree_core::{ObjectKind, RawCasWireFrame};
 use oaktree_server::backing::root_key;
 use oaktree_server::backup::{Vault, open_vault, over, read_point, restore_backup};
 use oaktree_server::config::{Backups, Config};
@@ -9,7 +10,7 @@ use oaktree_testing::safekeeping::backups_to;
 use oaktree_testing::together::founded;
 use oaktree_testing::{Any, Bench, Person, Server, free_address};
 use oaktree_crypto::ObjectId;
-use oaktree_storage::{ObjectKind, RawCasWireFrame, StorageError};
+use oaktree_storage::{StorageError, pack_frame};
 use serde_json::json;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -269,7 +270,7 @@ async fn a_backup_that_stopped_midway_leaves_no_gap_in_the_next() -> Any<()> {
     ana.land("ana", "app", one).await?;
     let cas = Arc::clone(server.node.app.service.cas());
     let (_, parts) = cas.encode_blob(b"one\n");
-    let frames = parts.iter().map(|(kind, bytes)| RawCasWireFrame::packed(*kind, bytes));
+    let frames = parts.iter().map(|(kind, bytes)| pack_frame(*kind, bytes));
     let frames: Vec<RawCasWireFrame> = frames.collect::<Result<_, _>>()?;
     cas.collect(&frames.iter().map(|frame| frame.id).collect(), Duration::ZERO)?;
 
@@ -312,7 +313,7 @@ async fn what_one_backup_could_not_read_the_next_one_saves() -> Any<()> {
     let chunk = parts
         .iter()
         .find(|(kind, _)| *kind == ObjectKind::Chunk)
-        .map(|(kind, bytes)| RawCasWireFrame::packed(*kind, bytes))
+        .map(|(kind, bytes)| pack_frame(*kind, bytes))
         .ok_or("no chunk")??;
     cas.collect(&HashSet::from([chunk.id]), Duration::ZERO)?;
     let root = Arc::new(root_key(&server.node.app.config, false)?);

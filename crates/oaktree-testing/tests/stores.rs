@@ -1,8 +1,7 @@
 use oaktree_cluster::journal::{Journal, Record, Sizes};
+use oaktree_core::ObjectKind;
 use oaktree_crypto::ObjectId;
-use oaktree_storage::{
-    Commit, MetaStore, ObjectKind, RedbStore, SegmentCas, SegmentCasConfig, StorageError,
-};
+use oaktree_storage::{Commit, MetaStore, RedbStore, SegmentCas, SegmentCasConfig, StorageError};
 use oaktree_testing::Any;
 use oaktree_testing::disk::{Dice, Disk, seed};
 use std::collections::BTreeMap;

@@ -1,11 +1,10 @@
 mod support;
 
-use oaktree_core::Changeset;
+use oaktree_core::{Changeset, ObjectKind};
 use oaktree_crypto::{HybridKeypair, ObjectId};
 use oaktree_platform::ErrorKind;
 use oaktree_platform::landing::{StackLanding, Via};
 use oaktree_platform::operation::Options;
-use oaktree_storage::ObjectKind;
 use serde_json::{Value, json};
 use support::{Any, Person, TestResult, World, kind_of};
 
@@ -612,5 +611,55 @@ fn a_new_branch_never_starts_from_what_the_rules_refuse_whatever_changes_meanwhi
     for branch in ["signed", "removed", "protected"] {
         assert!(!exists(branch)?, "{branch} was made");
     }
+    Ok(())
+}
+
+#[test]
+fn an_approval_given_through_an_app_stops_counting_when_the_app_is_suspended() -> TestResult {
+    let (world, ana, ben) = shared()?;
+    world.call(&ana, "repo.set_policy", at(json!({ "policy": { "approvals_needed": 1 } })))?;
+    let policy = json!({ "org": "ana", "agent_policy": { "approvals_count": true } });
+    world.call(&ana, "org.update", policy)?;
+    let one = world.change(&ben, "ana", "app", None, &[("a", Some("1\n"))])?;
+    let review = at(json!({ "title": "t", "branch": "main", "changes": [one] }));
+    world.call(&ben, "review.create", review)?;
+    let key = HybridKeypair::generate()?;
+    let app = json!({
+        "org": "ana",
+        "display_name": "Reviewer",
+        "public_keys": [key.public_key()],
+        "permissions": ["repo.read", "review.approve"],
+    });
+    let app = world.call(&ana, "app.set", app)?;
+    let install = |suspended: bool| {
+        json!({
+            "org": "ana",
+            "app": app["id"],
+            "permissions": ["repo.read", "review.approve"],
+            "suspended": suspended,
+        })
+    };
+    let installed = world.call(&ana, "installation.set", install(false))?;
+    let id = installed["id"].as_str().unwrap_or_default();
+    let proof = oaktree_auth::prove_installation(&key, id, world.now())?;
+    let made = world.call(&ana, "app.act_for_me", json!({ "proof": proof, "repo": "app" }))?;
+    let through_app = world.caller(made["token"].as_str().unwrap_or_default())?;
+    let approve = at(json!({ "number": 1, "verdict": "approve", "head": one }));
+    let given = world.call_as(&through_app, "review.verdict", approve)?;
+    assert_eq!(given["does_not_count"], Value::Null, "{given}");
+
+    world.call(&ana, "installation.set", install(true))?;
+    let shown = world.call(&ana, "review.get", at(json!({ "number": 1 })))?;
+    assert!(
+        shown["verdicts"][0]["does_not_count"]
+            .as_str()
+            .is_some_and(|why| why.contains("no longer approve")),
+        "{shown}"
+    );
+    let refused = world.call(&ben, "review.land", at(json!({ "number": 1 })));
+    assert_eq!(kind_of(refused), Some(ErrorKind::Forbidden));
+
+    world.call(&ana, "installation.set", install(false))?;
+    assert_eq!(world.call(&ben, "review.land", at(json!({ "number": 1 })))?["status"], "landed");
     Ok(())
 }

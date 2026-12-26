@@ -4,12 +4,13 @@ use crate::{ServerError, now_ns};
 use chrono::{DateTime, Utc};
 use oaktree_auth::{AuthError, change_root_key};
 use oaktree_cluster::command::{decode, encode};
+use oaktree_core::{ObjectKind, RawCasWireFrame};
 use oaktree_crypto::{HashDomain, ObjectId, RootKey, constant_time_eq, fill_random, hash_domain};
 use oaktree_platform::PlatformService;
 use oaktree_platform::leftovers::{Worth, worth_saving};
 use oaktree_storage::{
-    Copies, MvccCatalog, ObjectKind, ObjectSource, RawCasWireFrame, RecordPage, RedbStore, SegmentCas,
-    SegmentCasConfig, StorageError, Transaction, write_file_atomic,
+    Copies, MvccCatalog, ObjectSource, RecordPage, RedbStore, SegmentCas, SegmentCasConfig,
+    StorageError, Transaction, pack_frame, unpack_frame, write_file_atomic,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -335,7 +336,7 @@ impl Saver<'_> {
 
     fn save(&mut self, records: RecordPage) -> Result<ObjectId, ServerError> {
         self.turn.hold()?;
-        let piece = RawCasWireFrame::packed(ObjectKind::Chunk, &encode(&records)?)?;
+        let piece = pack_frame(ObjectKind::Chunk, &encode(&records)?)?;
         self.saved.records += records.len() as u64;
         let mut wanted = Vec::new();
         for (key, record) in &records {
@@ -522,7 +523,7 @@ fn each_piece(
             Ok(())
         })?;
         for frame in found {
-            each(decode(&frame.unpacked()?)?)?;
+            each(decode(&unpack_frame(&frame)?)?)?;
         }
     }
     Ok(())

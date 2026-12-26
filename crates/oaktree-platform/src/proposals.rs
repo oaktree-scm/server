@@ -79,11 +79,10 @@ impl Run<PlatformService> for ApproveProposal {
         if proposal.state != ProposalState::Open || proposal.expires_at_ns <= cx.now_ns {
             return Err(PlatformError::Conflict("this proposal is no longer open".to_string()));
         }
-        if !cx.permit.is_person() || cx.permit.sponsor() == proposal.sponsor {
-            return Err(PlatformError::Blocked(
-                "a person other than the one who proposed it must approve".to_string(),
-            ));
-        }
+        cx.permit.check_other_person(
+            &proposal.sponsor,
+            "a person other than the one who proposed it must approve",
+        )?;
         let entry = find_operation(&proposal.operation)?;
         let approval = Approval { org_id: &org_id };
         let input = proposal.input.clone();
@@ -113,10 +112,11 @@ impl Run<PlatformService> for WithdrawProposal {
         if proposal.state != ProposalState::Open {
             return Err(PlatformError::Conflict("this proposal is no longer open".to_string()));
         }
-        let own = cx.permit.sponsor() == proposal.sponsor;
-        if !own && !cx.permit.may(oaktree_auth::Permissions::ADMIN_ORG) {
-            return Err(PlatformError::Blocked(format!("'{}' proposed this", proposal.proposed_by)));
-        }
+        cx.permit.check_sponsor_or(
+            &proposal.sponsor,
+            oaktree_auth::Permissions::ADMIN_ORG,
+            &format!("'{}' proposed this", proposal.proposed_by),
+        )?;
         proposal.state = ProposalState::Withdrawn {
             by: cx.actor().to_string(),
         };

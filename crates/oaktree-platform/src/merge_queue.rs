@@ -11,10 +11,10 @@ use crate::pipelines::{Purpose, Scheduler, Start, lane, load_run, repo_of_job};
 use crate::repos::{Repo, branch_ref, landing_policy, require_repo};
 use crate::reviews::{Review, ReviewState, load_review};
 use oaktree_auth::{Permissions, StandingOrder, Ttl, audit_permit};
+use oaktree_core::LandedChangeset;
 use oaktree_crypto::ObjectId;
 use oaktree_merge::{
-    Attachment, LandedChangeset, LandingStep, LandingTarget, MergeError, PreparedStack,
-    StackRejection,
+    Attachment, LandingStep, LandingTarget, MergeError, PreparedStack, StackRejection,
 };
 use oaktree_storage::{StorageError, Transaction};
 use serde::{Deserialize, Serialize};
@@ -666,12 +666,12 @@ impl Run<PlatformService> for UnqueueReview {
     fn run(&self, cx: &mut Cx<'_, Self>) -> Result<QueueEntry, PlatformError> {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let review = load_review(cx.tx, &repo.id, self.number)?;
-        let own = review.author == cx.actor() || review.sponsor == cx.permit.sponsor();
-        if !own && !cx.permit.may(Permissions::LAND) {
-            return Err(PlatformError::Blocked(
-                "only its author, or someone who may land changes, can take it out".to_string(),
-            ));
-        }
+        cx.permit.check_actor_or_sponsor_or(
+            &review.author,
+            &review.sponsor,
+            Permissions::LAND,
+            "only its author, or someone who may land changes, can take it out",
+        )?;
         let reason = format!("{} took it out", cx.actor());
         let now_ns = cx.now_ns;
         cx.service.scheduler(cx.tx).leave_queue(&repo, self.number, &reason, now_ns)?;

@@ -5,7 +5,7 @@ use crate::fair_queue::Queue;
 use crate::job_cache::MOST_OBSERVED;
 use crate::objects::in_pool;
 use crate::operation::{Cx, Page, PublicCx, PublicRun, Run, list_page};
-use crate::orgs::{load_org, require_org};
+use crate::orgs::{is_org_open, require_org};
 use crate::pipelines::{
     JOB_QUEUE, Job, JobLease, JobResult, LogPart, PipelineRun, Purpose, QueuedJob, Scheduler,
     load_job, load_run, repo_of_job, save_job,
@@ -14,8 +14,8 @@ use crate::redact::Redactor;
 use crate::repos::{Repo, require_repo};
 use crate::secrets::{SecretUse, open_secrets, seal_for_runner};
 use oaktree_auth::{
-    AuthEngine, AuthError, IssuedToken, JobIdentity, Narrowing, NewToken, Permissions, Subject, Ttl,
-    WorkloadIdentity, check_proof, issue_workload_jwt, random_id,
+    AuthEngine, AuthError, IssuedToken, JobIdentity, Subject, Ttl, WorkloadIdentity,
+    issue_workload_jwt, random_id,
 };
 use oaktree_crypto::{HybridKemPublicKey, HybridPublicKey};
 use oaktree_storage::Transaction;
@@ -211,24 +211,11 @@ impl PublicRun<PlatformService> for SignInRunner {
         let input = self;
         let refused = || AuthError::ImpersonationBlocked(input.proof.subject.clone());
         let runner = load_runner(cx.tx, &input.proof.subject)?.ok_or_else(refused)?;
-        check_proof(&input.proof, cx.tx, RUNNER_SIGN_IN, &runner.public_key, cx.now_ns)?;
-        let subject = Subject::Runner { id: runner.id };
-        Ok(cx.service.auth().issue(
+        Ok(cx.service.auth().issue_for_runner(
             cx.tx,
-            None,
-            NewToken {
-                actor: subject.key(),
-                subject,
-                agent: None,
-                limits: Narrowing {
-                    org_id: runner.org_id,
-                    ..Narrowing::unrestricted(Permissions::RUNNER)
-                },
-                via_installation: None,
-                bound_key_id: Some(runner.public_key.key_id),
-                ttl: SESSION,
-                revocable_by: Vec::new(),
-            },
+            &runner,
+            &input.proof,
+            SESSION,
             cx.now_ns,
         )?)
     }
@@ -303,10 +290,6 @@ fn why_waiting(known: &[Runner], queued: &QueuedJob) -> Option<String> {
     })
 }
 
-fn is_open(tx: &mut Transaction, org_id: &str) -> Result<bool, PlatformError> {
-    Ok(load_org(tx, org_id)?.is_some_and(|org| org.closed.is_none()))
-}
-
 fn hosted_jobs(tx: &mut Transaction, org_id: &str) -> Result<usize, PlatformError> {
     let running: Vec<(String, Running)> =
         tx.list(RUNNING, &format!("{org_id}/"), None, usize::MAX)?;
@@ -319,7 +302,7 @@ fn candidates(
     runner: &Runner,
 ) -> Result<Vec<(String, QueuedJob)>, PlatformError> {
     if let Some(org_id) = &runner.org_id {
-        if !is_open(cx.tx, org_id)? {
+        if !is_org_open(cx.tx, org_id)? {
             return Ok(Vec::new());
         }
         let mut waiting = Vec::new();
@@ -351,7 +334,7 @@ fn candidates(
         let free = match allowed.get(&org_id) {
             Some(free) => *free,
             None => {
-                let free = is_open(tx, &org_id)? && hosted_jobs(tx, &org_id)? < limit;
+                let free = is_org_open(tx, &org_id)? && hosted_jobs(tx, &org_id)? < limit;
                 allowed.insert(org_id, free);
                 free
             }
@@ -414,7 +397,8 @@ fn give(
         _ => None,
     };
     let wanted = SecretUse {
-        repo: &repo,
+        repo_id: &repo.id,
+        org_id: &repo.org_id,
         trusted: job.trusted,
         on_branch: run.landed.then_some(run.branch.as_str()),
         environment,
@@ -477,34 +461,17 @@ fn job_token(
     job: &Job,
     now_ns: i64,
 ) -> Result<IssuedToken, PlatformError> {
-    let identity = identity(&repo.id, job);
-    let permissions = Permissions::READ_REPO
-        .union(Permissions::READ_ARTIFACTS)
-        .union(Permissions::WRITE_ARTIFACTS)
-        .union(Permissions::UPLOAD);
     let lifetime = job
         .spec
         .timeout_seconds
         .as_seconds()
         .saturating_add(GRACE.as_seconds());
-    Ok(service.auth().issue(
+    Ok(service.auth().issue_for_job(
         tx,
-        None,
-        NewToken {
-            actor: identity.key(),
-            subject: Subject::Job(identity),
-            agent: None,
-            limits: Narrowing {
-                org_id: Some(repo.org_id.clone()),
-                repo_id: Some(repo.id.clone()),
-                permissions,
-                write_paths: Vec::new(),
-            },
-            via_installation: None,
-            bound_key_id: None,
-            ttl: Ttl::seconds(lifetime),
-            revocable_by: Vec::new(),
-        },
+        &repo.org_id,
+        &repo.id,
+        identity(&repo.id, job),
+        Ttl::seconds(lifetime),
         now_ns,
     )?)
 }
@@ -625,7 +592,8 @@ impl Run<PlatformService> for WriteLog {
         }
         let run = load_run(cx.tx, &repo.id, job.run)?;
         let wanted = SecretUse {
-            repo: &repo,
+            repo_id: &repo.id,
+            org_id: &repo.org_id,
             trusted: job.trusted,
             on_branch: run.landed.then_some(run.branch.as_str()),
             environment: match &run.purpose {

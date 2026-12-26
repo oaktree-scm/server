@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use http::header;
 use oaktree_client::{Call, Client, ClientError, Identity, Payload, Reply, Transport};
+use oaktree_core::{ObjectKind, RawCasWireFrame};
 use oaktree_crypto::{ObjectId, TrustedRoots, server_config};
 use oaktree_platform::ErrorKind;
 use oaktree_platform::objects::LARGEST_SENT_ALONG;
@@ -22,7 +23,7 @@ use oaktree_protocol::{
     FetchRequest, LARGEST_FETCH, PACK_TYPE, PROOF, PackReader, begin_pack, end_pack,
     write_frame, write_held,
 };
-use oaktree_storage::{LOCK_FILE, ObjectKind, RawCasWireFrame, SegmentCas, SegmentCasConfig, StorageError, free_space};
+use oaktree_storage::{LOCK_FILE, SegmentCas, SegmentCasConfig, StorageError, free_space};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;

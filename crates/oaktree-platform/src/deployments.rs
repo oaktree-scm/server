@@ -488,8 +488,9 @@ impl Run<PlatformService> for StartDeployment {
         let repo = require_repo(cx.tx, &cx.permit.target().id)?;
         let environment = load_environment(cx.tx, &repo.id, &self.environment)?;
         let rules = &environment.rules;
-        if !cx.permit.is_person() && !rules.allow_agents {
-            return blocked(format!("only a person can deploy to '{}'", self.environment));
+        if !rules.allow_agents {
+            cx.permit
+                .check_person(&format!("only a person can deploy to '{}'", self.environment))?;
         }
         let slot = match &self.slot {
             Some(slot) if rules.lifetime_seconds.is_some() => slot.clone(),
@@ -561,12 +562,11 @@ impl Run<PlatformService> for ApproveDeployment {
         if deployment.progress != Progress::WaitingForApproval {
             return Err(PlatformError::Conflict("it isn't waiting for approval".to_string()));
         }
+        cx.permit.check_other_person(
+            &deployment.sponsor,
+            "a person other than the one who started it must agree",
+        )?;
         let sponsor = cx.permit.sponsor();
-        if !cx.permit.is_person() || sponsor == deployment.sponsor {
-            return Err(PlatformError::Blocked(
-                "a person other than the one who started it must agree".to_string(),
-            ));
-        }
         if deployment.agreed.iter().any(|held| held.sponsor == sponsor) {
             return Ok(deployment);
         }
@@ -683,11 +683,11 @@ impl Run<PlatformService> for RollBack {
             )));
         }
         let environment = load_environment(cx.tx, &repo.id, &target.environment)?;
-        if !cx.permit.is_person() && !environment.rules.allow_agents {
-            return Err(PlatformError::Blocked(format!(
+        if !environment.rules.allow_agents {
+            cx.permit.check_person(&format!(
                 "only a person can deploy to '{}'",
                 target.environment
-            )));
+            ))?;
         }
         let (by, sponsor, now) = (cx.actor().to_string(), cx.permit.sponsor(), cx.now_ns);
         cx.service

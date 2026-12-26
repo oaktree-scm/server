@@ -2,9 +2,10 @@ use crate::{ServerError, now_ns};
 use crate::config::Bucketed;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use oaktree_cluster::{Found, Lately, pass_along};
+use oaktree_core::RawCasWireFrame;
 use oaktree_crypto::ObjectId;
 use oaktree_protocol::{PackReader, begin_pack, end_pack, write_frame};
-use oaktree_storage::{Copies, ObjectSource, Past, RawCasWireFrame, StorageError};
+use oaktree_storage::{Copies, ObjectSource, Past, StorageError};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
 use object_store::{

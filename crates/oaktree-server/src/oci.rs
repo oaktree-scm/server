@@ -10,8 +10,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use http::request::Parts;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use oaktree_auth::Caller;
-use oaktree_platform::ErrorKind;
+use oaktree_auth::{Caller, ReadArtifacts, RepoName, RepoRef, WriteArtifacts};
+use oaktree_platform::{ErrorKind, PlatformError};
 use oaktree_platform::images::{DEFAULT_IMAGE, INDEX, ImageName, LARGEST_MANIFEST};
 use serde_json::json;
 use std::collections::HashMap;
@@ -204,6 +204,32 @@ impl Visit {
     }
 }
 
+async fn check_route(visit: &Visit, reads: bool) -> Result<(), Refusal> {
+    let (caller, name) = visit.caller();
+    visit
+        .app
+        .work(move |service| {
+            let repo = RepoName {
+                org: &name.org,
+                repo: &name.repo,
+            };
+            let now = now_ns();
+            service.catalog().look(|tx| -> Result<(), PlatformError> {
+                if reads {
+                    service
+                        .auth()
+                        .authorize_route::<ReadArtifacts, RepoRef>(tx, &caller, repo, now)?;
+                } else {
+                    service
+                        .auth()
+                        .authorize_route::<WriteArtifacts, RepoRef>(tx, &caller, repo, now)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+}
+
 async fn serve(app: &Arc<App>, mut parts: Parts, body: Body) -> Result<Response, OciRefusal> {
     let path = parts.uri.path().strip_prefix("/v2/").unwrap_or_default();
     let (name, place) = locate(path).ok_or_else(|| {
@@ -220,6 +246,18 @@ async fn serve(app: &Arc<App>, mut parts: Parts, body: Body) -> Result<Response,
     };
     let method = parts.method.clone();
     let reads = [Method::GET, Method::HEAD].contains(&method);
+    let read_only = match &place {
+        Place::Blob(_) | Place::Manifest(_) | Place::Referrers(_) | Place::Tags if reads => true,
+        Place::Uploads if method == Method::POST => false,
+        Place::Upload(_)
+            if [Method::GET, Method::PATCH, Method::PUT, Method::DELETE].contains(&method) =>
+        {
+            false
+        }
+        Place::Manifest(_) if method == Method::PUT => false,
+        _ => return Err(crate::api::wrong_method().await.into()),
+    };
+    check_route(&visit, read_only).await?;
     Ok(match place {
         Place::Blob(digest) if reads => blob(visit, &parts, digest).await?,
         Place::Uploads if method == Method::POST => begin_upload(visit, body).await?,

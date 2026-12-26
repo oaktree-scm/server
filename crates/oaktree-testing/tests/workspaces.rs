@@ -1,7 +1,7 @@
-use oaktree_core::RepoPath;
+use oaktree_core::{RawCasWireFrame, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_mount::LiveMount;
-use oaktree_storage::{ObjectSource, Past, RawCasWireFrame, SegmentCas, SegmentCasConfig, StorageError};
+use oaktree_storage::{ObjectSource, Past, SegmentCas, SegmentCasConfig, StorageError};
 use oaktree_testing::Any;
 use oaktree_testing::disk::{Dice, Disk, seed};
 use oaktree_workspace::{Act, CommitOptions, Workspace, WorkspaceConfig, WorkspaceError};
